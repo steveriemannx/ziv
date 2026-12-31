@@ -5,8 +5,9 @@ host interface, explicit phase hooks, caller event scratch storage and no
 allocation. It is driven by the host and is not a global scheduler. The macOS
 example (`src/examples/macos_window.zig`) now drives its `app.App` through
 `runtime.Runtime`: native input text is copied into fixed host event slots,
-`poll_events` drains the queue, phase hooks deliver input and run
-layout/semantics/paint, and `Host.present` presents the rendered frame. The
+`poll_events` drains the queue, phase hooks deliver input (including text-input
+editing/IME and virtual-list selection/scroll) and run layout/semantics/paint,
+and `Host.present` presents the rendered frame. The
 runtime remains decoupled from `core`, `app` and platform code and optional;
 callers map core pending flags into runtime work at a host boundary. The
 example does not use deadlines/timers or asynchronous presentation yet, and

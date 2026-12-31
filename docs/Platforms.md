@@ -33,7 +33,7 @@ environment can execute Zig-generated native code or WebAssembly.
 | Build and launch | `zig build run-macos` |
 | Adapter tests | `zig build test-macos` |
 | Installed artifact | `zig-out/bin/ziv-macos` (also produced by `zig build`) |
-| Entry points | `src/examples/macos_window.zig`, `macos_root.zig`, `src/platform/macos.zig`, `src/platform/macos/window.m`, `src/platform/coretext.zig`, `src/platform/macos/coretext.m` |
+| Entry points | `src/examples/macos_window.zig`, `macos_root.zig`, `src/platform/macos.zig`, `src/platform/macos/window.m` (window, events and pasteboard helpers), `src/platform/coretext.zig`, `src/platform/macos/coretext.m` |
 
 The example is compiled with Objective-C ARC and links `Cocoa`, `CoreGraphics`,
 `CoreText` and `Foundation`. The selected build target must be macOS; other
@@ -51,8 +51,14 @@ Capabilities implemented in the initial adapter and example:
   are copied into fixed host slots, `poll_events` drains them, phase hooks
   deliver input and run layout/semantics/paint, and `Host.present` presents the
   frame. Runtime deadlines/timers and asynchronous presentation are not used.
-- Retained `app.App` control tree with panel/label/button controls, focus and
-  pointer interaction, dynamic label text, semantics cache and fixed storage.
+- Retained `app.App` control tree with panel/label/button controls, a
+  single-line text input and a 24-row virtual scroll list; focus, pointer
+  capture/drag selection, keyboard navigation, semantic cache and fixed storage.
+- Text-input operations: UTF-8 insertion/deletion, caret movement, Shift/drag
+  selection, Cmd/Ctrl+A/C/X/V through host clipboard hooks, Enter action
+  invocation and IME composition preview/commit/cancel. The example connects
+  clipboard hooks to the macOS general pasteboard; list scrolling uses only
+  visible-row geometry/paint and clamps to content.
 - `platform/coretext` system-font `font.Engine` with CoreText cascade fallback
   for CJK and other scripts, logical metrics, grayscale coverage rasterization
   and a reusable native mask buffer; single-line text only.
@@ -61,14 +67,15 @@ Capabilities implemented in the initial adapter and example:
 
 Explicit limitations:
 
-- `app.App` is fixed capacity (64 scene/record slots, 272 commands, 16 clips)
-  and layout slots are not recycled; rendering is full-frame with no damage
-  tracking or partial redraw.
-- No full IME or composition text editing/UI yet; forwarded composition events
-  are delivered to `app.App` but there is no editable text control or candidate
-  UI, and text selection/caret are not implemented.
+- `app.App` is fixed capacity (64 scene/record slots, 272 commands, 16 clips,
+  128 text bytes and 64 composition bytes per input) and layout slots are not
+  recycled; rendering is full-frame with no damage tracking or partial redraw.
+- Text input is single-line: multi-line/rich text, grapheme-cluster-perfect
+  deletion for all scripts and a custom IME candidate UI are not implemented;
+  AppKit supplies marked-text events and the input draws a composition preview,
+  but end-to-end IME on a real host is not yet accepted.
 - No native accessibility tree, accessibility actions or bridge; `App` only
-  caches semantic entries.
+  caches semantic entries (now including text-input and list roles).
 - No GPU rendering backend; presentation uses software RGBA frames.
 - CoreText is main-thread only, non-reentrant, and single-line; optical sizing
   can shift logical widths slightly across device scales.
@@ -77,22 +84,23 @@ Explicit limitations:
 
 Verification recorded on the host above (2026-12-31):
 
-- `zig build test`: 120/120 passed; `zig build test -Dreactive=true`: 120/120
+- `zig build test`: 126/126 passed; `zig build test -Dreactive=true`: 126/126
   passed.
-- `zig build test-macos`: 130/130 passed, including adapter conversion,
-  CoreText, showcase, bitmap-font and example key/pointer/metric helper tests.
+- `zig build test-macos`: 155/155 passed, including adapter conversion,
+  CoreText, showcase, text-input/list/controls tests and example layout/helper
+  tests.
 - `zig build` produced `zig-out/bin/ziv-macos` (Mach-O 64-bit arm64). Launching
   it directly opened a visible layer-0 on-screen window reported by
-  `CGWindowListCopyWindowInfo` as 720x512 points including the title bar. The
-  process ran for 20 seconds at 0.0% CPU with empty stderr, then exited when
-  sent `SIGTERM`.
+  `CGWindowListCopyWindowInfo` as 760x732 points including the title bar. The
+  process ran for 15 seconds with 0.0% recent CPU (~0.20–0.21s total process CPU time
+  at 3–15s) and empty stderr, then exited when sent `SIGTERM`.
 - Previously recorded on the same host: the AppKit shim was exercised in an
   isolated native harness for window creation, RGBA orientation,
   pointer/key/scroll/composition events, resize, backing-scale tracking, stop
   and close teardown.
 
 Not yet accepted as full native-host evidence: end-to-end pointer/keyboard
-interaction, live resize/scale changes, multilingual IME and graceful shutdown
+interaction, live resize/scale changes, real multilingual IME and graceful shutdown
 through the example were not automated on this host because screen-capture and
 accessibility automation permissions were unavailable. This run verified the
 on-screen window record, idle process state and clean `SIGTERM` stop, not a

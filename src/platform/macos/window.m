@@ -1254,3 +1254,29 @@ void ziv_mac_window_set_title(ZivMacWindow *window, const char *title) {
 const char *ziv_mac_window_last_error(void) {
     return g_last_error;
 }
+
+size_t ziv_mac_clipboard_read(char *buffer, size_t capacity) {
+    if (![NSThread isMainThread]) return 0;
+    if (buffer == NULL || capacity == 0) return 0;
+    NSPasteboard *pasteboard = [NSPasteboard generalPasteboard];
+    NSString *string = [pasteboard stringForType:NSPasteboardTypeString];
+    if (string == nil) return 0;
+    NSData *data = [string dataUsingEncoding:NSUTF8StringEncoding];
+    if (data == nil || data.length == 0) return 0;
+    size_t length = data.length;
+    if (length > capacity) length = capacity;
+    if (length > 0) memcpy(buffer, data.bytes, length);
+    return length;
+}
+
+void ziv_mac_clipboard_write(const char *text, size_t length) {
+    if (![NSThread isMainThread]) return;
+    NSPasteboard *pasteboard = [NSPasteboard generalPasteboard];
+    [pasteboard clearContents];
+    if (text == NULL || length == 0) return;
+    NSData *data = [NSData dataWithBytes:text length:length];
+    NSString *string = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (string != nil) {
+        [pasteboard setString:string forType:NSPasteboardTypeString];
+    }
+}

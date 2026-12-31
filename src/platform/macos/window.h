@@ -104,6 +104,16 @@ void ziv_mac_window_present(ZivMacWindow *window);
 void ziv_mac_window_set_title(ZivMacWindow *window, const char *title);
 const char *ziv_mac_window_last_error(void);
 
+/*
+ * Main-thread general-pasteboard helpers used by the example's clipboard
+ * callbacks. `read` copies up to `capacity` UTF-8 bytes into `buffer` and
+ * returns the number of bytes copied (0 when unavailable or empty); output may
+ * be truncated. `write` replaces the pasteboard string with `text` (empty or
+ * NULL clears it). Returned/copied text is owned by the caller's buffer.
+ */
+size_t ziv_mac_clipboard_read(char *buffer, size_t capacity);
+void ziv_mac_clipboard_write(const char *text, size_t length);
+
 #ifdef __cplusplus
 }
 #endif

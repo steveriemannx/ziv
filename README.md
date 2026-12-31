@@ -23,14 +23,18 @@ destruction with independent paint, layout and semantic requests. Headless
 modules provide a retained box layout, draw commands, a deterministic software
 rasterizer, hit testing/focus/pointer capture, UTF-8 text measurement and
 wrapping, a bitmap pixel font, a borrowed `font.Engine` abstraction (built-in
-bitmap engine plus a `text.Metrics` adapter), retained panel/label/button
-controls with semantic descriptions, and a host-driven runtime loop with
-explicit wakeups. The fixed-capacity `app.App` integration composes scene,
+bitmap engine plus a `text.Metrics` adapter), retained panel/label/button,
+single-line text-input and virtual scroll-list controls with semantic
+descriptions, and a host-driven runtime loop with explicit wakeups. Text
+inputs support caret/selection, UTF-8 editing, clipboard copy/cut/paste through
+host hooks, and IME composition preview; virtual lists paint, measure and draw
+only visible rows. The fixed-capacity `app.App` integration composes scene,
 layout, input, paint, software rendering, controls and font metrics into one
 retained application; its capacities (64 scene nodes, 64 layout slots, 272
-paint commands) are compile-time constants and it never allocates. Callers can
-still compose the lower-level modules directly. The opt-in configuration adds
-a signal and a single-node binding for stable standalone `Node` addresses.
+paint commands, 128 text bytes and 64 composition bytes per input) are
+compile-time constants and it never allocates. Callers can still compose the
+lower-level modules directly. The opt-in configuration adds a signal and a
+single-node binding for stable standalone `Node` addresses.
 
 ## Native macOS example
 
@@ -43,18 +47,19 @@ zig build run-macos
 
 This builds and installs `zig-out/bin/ziv-macos`, then opens an AppKit window.
 The example initializes a CoreText system-font `font.Engine` (with cascade
-fallback for CJK), builds a small retained control tree with `app.App` and the
-panel/label/button controls, feeds native events, viewport/scale changes and
-wakeups through a host-driven `runtime.Runtime` loop, and presents
-software-rendered RGBA frames in the window. Adapter, CoreText, showcase and
-example-helper tests can be run with `zig build test-macos`. The example is the
-first real host, not a complete native host or framework: `App` is fixed
-capacity and renders full frames, text editing/IME composition, text selection,
-accessibility actions/native bridges, GPU rendering and other platforms remain
-planned. The default library build and headless tests do not require macOS,
-AppKit, Objective-C or reactive code; the macOS example is only compiled when
-the selected target is macOS, and `run-macos` and `test-macos` report
-unavailable on other targets. `src/showcase.zig` remains the headless
+fallback for CJK), builds a retained control tree with `app.App` containing
+panel/label/button controls, a text input and a 24-row virtual list, wires
+clipboard shortcuts to the macOS general pasteboard, feeds native events,
+viewport/scale changes and wakeups through a host-driven `runtime.Runtime` loop,
+and presents software-rendered RGBA frames in the window. Adapter, CoreText,
+showcase and example tests can be run with `zig build test-macos`. The example
+is the first real host, not a complete native host or framework: `App` is fixed
+capacity and renders full frames, text input is single-line without rich/multi-
+line editing, accessibility actions/native bridges, GPU rendering and other
+platforms remain planned. The default library build and headless tests do not
+require macOS, AppKit, Objective-C or reactive code; the macOS example is only
+compiled when the selected target is macOS, and `run-macos` and `test-macos`
+report unavailable on other targets. `src/showcase.zig` remains the headless
 lower-level feature demo; the window example uses `App` and CoreText.
 
 ## Design guide

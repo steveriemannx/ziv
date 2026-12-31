@@ -62,9 +62,17 @@ root) is bounded by `max_nodes`. `create` reports `error.SceneFull`,
 `error.LayoutFull` or `error.OutOfMemory` without publishing partial records;
 failed layout or scene creation unwinds through `errdefer`.
 
-Text slices passed to controls and `App.create`/`setText` are borrowed until
-overwritten, destroyed or deinitialized; callers must keep their bytes alive and
-must not rely on copies. `font.Engine` is a borrowed vtable value whose context
+Label/button text slices passed to controls and `App.create`/`setText` are
+borrowed until overwritten, destroyed or deinitialized; callers must keep their
+bytes alive and must not rely on copies. Text-input initial text and `setText`
+bytes are copied into fixed per-record buffers (`max_text_bytes`, reporting
+`error.TextTooLong` when they do not fit); composition previews are copied into
+`max_composition_bytes` via composition events, and editing clamps invalid
+cursor/selection offsets and rejects text beyond capacity without partial
+mutation. Scroll-list item slices and label bytes remain borrowed from the
+caller until `setItems`, `destroy` or `deinit`. App clipboard hooks are borrowed
+callbacks: `write` receives a slice valid only for the call, and `read` returns
+bytes that `App` copies immediately into its scratch/input buffer. `font.Engine` is a borrowed vtable value whose context
 must outlive every measure/draw call; `text` slices and target surfaces are
 borrowed for one call only and the engine must not be re-entered or have the
 surface mutated through another path during a draw. `BitmapEngine` retains no
@@ -74,12 +82,12 @@ main-thread only, not reentrant, and must outlive every `font.Engine` borrowed
 from it. The example initializes it before `app.App` and deinitializes the app
 before the CoreText engine.
 
-Callbacks invoked by `App.activate`/pointer/key dispatch run synchronously after
-state updates and invalidation. They may call non-reentrant mutations such as
-`setText`, `setVisible` or `destroy` on the same app, but must not re-enter
-`render`, `deinit`, pointer or key handlers. Semantic slices and names are
-borrowed until the next `refreshSemantics`, `destroy`, text overwrite or
-`deinit`.
+Callbacks invoked by `App.activate`/pointer/key dispatch (including text-input
+Enter actions and list activation) run synchronously after state updates and
+invalidation. They may call non-reentrant mutations such as `setText`,
+`setVisible` or `destroy` on the same app, but must not re-enter `render`,
+`deinit`, pointer or key handlers. Semantic slices and names are borrowed until
+the next `refreshSemantics`, `destroy`, text overwrite or `deinit`.
 
 ## Native macOS adapter and window
 

@@ -13,9 +13,14 @@
 //! input validator borrows `self`, and fixed storage fields are borrowed by
 //! the scene, layout and command list. `deinit` is idempotent at the same
 //! address and releases no heap memory. `font.Engine` is borrowed and must
-//! stay valid until after `deinit`; text slices passed to `create` and
-//! `setText` are borrowed (never copied) until overwritten, destroyed or
-//! `deinit`.
+//! stay valid until after `deinit`. Label/button text slices passed to `create`
+//! and `setText` are borrowed (never copied) until overwritten, destroyed or
+//! `deinit`. Text-input initial text and `setText` bytes are copied into fixed
+//! per-record buffers (`max_text_bytes`) and composition previews into
+//! `max_composition_bytes`; scroll-list item arrays and strings are borrowed
+//! from the caller. Clipboard callbacks are borrowed and their context must
+//! outlive `App`; writes receive a slice borrowed for the call, while reads
+//! return a slice App copies before returning.
 //!
 //! ## Fixed capacities and layout storage
 //!
@@ -30,26 +35,33 @@
 //!
 //! Layout, hit targets and semantics use logical units; paint commands and
 //! software rendering use physical pixels scaled by the stored device scale.
-//! `resize` stores the viewport and re-measures label/button text when the
-//! scale changes. `layout` is idempotent: it runs layout, rebuilds committed
-//! hit targets and consumes layout requests. `render` is a full-frame,
-//! idempotent render: it validates the surface, clears, emits visible widget
-//! backgrounds in painter order, rasterizes commands, draws visible text, and
-//! finally consumes paint requests and refreshes/consumes semantics. A failed
-//! render leaves pending requests intact.
+//! `resize` stores the viewport and re-measures label/button/input text when
+//! the scale changes. `layout` is idempotent: it runs layout, rebuilds
+//! committed hit targets, keeps text-input carets and selected list rows
+//! visible, and consumes layout requests. `render` is a full-frame, idempotent
+//! render: it validates the surface, clears, emits visible widget backgrounds,
+//! selection/caret/scroll-list decorations in painter order, rasterizes
+//! commands, draws visible text (including composition previews and virtual
+//! list rows), and finally consumes paint requests and refreshes/consumes
+//! semantics. A failed render leaves pending requests intact.
 //!
 //! ## Input and callbacks
 //!
 //! Pointer and keyboard input use committed hit targets plus `input.InputState`.
-//! Only enabled, effectively visible buttons receive pointer input and focus;
-//! hidden subtrees are skipped by hit targets, rendering and semantics.
-//! Callbacks are invoked synchronously after state updates and invalidation;
-//! they may call any non-reentrant App mutation (`setText`, `setVisible`,
-//! `destroy`, ...) but must not call `render`, `deinit` or another `pointer` /
-//! `key` handler on the same App. Mutations are reflected immediately and
-//! invalidations remain pending for the next frame. Semantics slices and
-//! names are borrowed until the next `refreshSemantics`, `destroy`, text
-//! overwrite or `deinit`.
+//! Enabled, effectively visible buttons, text inputs and virtual lists receive
+//! pointer input and focus; hidden subtrees are skipped by hit targets,
+//! rendering and semantics. Text inputs support single-line UTF-8 insertion,
+//! backspace/delete, arrow/home/end navigation, Shift selection, drag
+//! selection, Cmd/Ctrl+A/C/X/V through optional clipboard hooks, Enter action
+//! invocation and IME composition preview/commit/cancel. Virtual lists render
+//! only visible rows, select rows by click or keyboard, and scroll with the
+//! wheel while clamping to content. Callbacks are invoked synchronously after
+//! state updates and invalidation; they may call any non-reentrant App mutation
+//! (`setText`, `setVisible`, `destroy`, ...) but must not call `render`,
+//! `deinit` or another `pointer` / `key` handler on the same App. Mutations are
+//! reflected immediately and invalidations remain pending for the next frame.
+//! Semantics slices and names are borrowed until the next `refreshSemantics`,
+//! `destroy`, text overwrite or `deinit`.
 
 const std = @import("std");
 const core = @import("core.zig");
@@ -67,6 +79,21 @@ pub const max_commands = max_nodes * 4 + 16;
 pub const max_hit_targets = 64;
 pub const max_semantics = 64;
 pub const max_clips = 16;
+/// Maximum copied UTF-8 bytes retained per text-input node.
+pub const max_text_bytes = 128;
+/// Maximum composition preview bytes retained per text-input node.
+pub const max_composition_bytes = 64;
+
+/// Host clipboard hooks used by text-input copy, cut and paste shortcuts.
+/// Both callbacks are optional; their context is borrowed and must stay valid
+/// for the lifetime of the App. `read` receives caller-provided scratch storage
+/// and returns a borrowed slice (valid at least until the next callback) or
+/// null when the clipboard is empty/unavailable; App copies it immediately.
+pub const Clipboard = struct {
+    context: ?*anyopaque = null,
+    read: ?*const fn (context: ?*anyopaque, buffer: []u8) ?[]const u8 = null,
+    write: ?*const fn (context: ?*anyopaque, text: []const u8) void = null,
+};
 
 pub const Action = struct {
     context: ?*anyopaque = null,
@@ -107,6 +134,10 @@ const Record = struct {
     widget: controls.Widget = .none,
     action: ?Action = null,
     content_size: geometry.Size = .{},
+    text_buffer: [max_text_bytes]u8 = undefined,
+    text_len: usize = 0,
+    composition_buffer: [max_composition_bytes]u8 = undefined,
+    composition_len: usize = 0,
 };
 
 pub const App = struct {
@@ -115,6 +146,7 @@ pub const App = struct {
     clear_color: paint.Color = paint.Color.black,
     viewport: Viewport = .{},
     root_id: core.NodeId = undefined,
+    clipboard: Clipboard = .{},
 
     scene_storage: core.Scene.FixedStorage(max_nodes) = .{},
     scene: core.Scene = .{},
@@ -282,7 +314,7 @@ pub const App = struct {
 
     fn measureWidget(self: *const App, widget: controls.Widget) geometry.Size {
         return switch (widget) {
-            .label, .button => widget.measure(self.engine, self.viewport.scale),
+            .label, .button, .text_input, .scroll_list => widget.measure(self.engine, self.viewport.scale),
             .none, .panel => .{},
         };
     }
@@ -291,7 +323,7 @@ pub const App = struct {
         for (&self.records) |*rec| {
             if (!rec.active) continue;
             switch (rec.widget) {
-                .label, .button => {
+                .label, .button, .text_input, .scroll_list => {
                     const size = rec.widget.measure(self.engine, self.viewport.scale);
                     rec.content_size = size;
                     self.layout_engine.setContentSize(rec.layout_id, size);
@@ -305,7 +337,7 @@ pub const App = struct {
         self: *App,
         parent: core.NodeId,
         spec: NodeSpec,
-    ) error{ InvalidNode, SceneFull, LayoutFull, OutOfMemory, Cycle }!core.NodeId {
+    ) error{ InvalidNode, SceneFull, LayoutFull, OutOfMemory, Cycle, TextTooLong }!core.NodeId {
         const parent_index = self.findRecordIndex(parent) orelse return error.InvalidNode;
         const parent_layout = self.records[parent_index].layout_id;
         const parent_scene = self.records[parent_index].scene_id orelse return error.InvalidNode;
@@ -318,8 +350,29 @@ pub const App = struct {
         }
         const record_index = free_index orelse return error.SceneFull;
 
-        const content_size = switch (spec.widget) {
-            .label, .button => self.measureWidget(spec.widget),
+        var widget = spec.widget;
+        var initial_text_len: usize = 0;
+        var initial_composition_len: usize = 0;
+        if (widget.asTextInput()) |text_input| {
+            if (text_input.text.len > max_text_bytes) return error.TextTooLong;
+            @memcpy(self.records[record_index].text_buffer[0..text_input.text.len], text_input.text);
+            text_input.text = self.records[record_index].text_buffer[0..text_input.text.len];
+            initial_text_len = text_input.text.len;
+            text_input.cursor = @min(text_input.cursor, text_input.text.len);
+            if (text_input.selection_anchor) |anchor| {
+                text_input.selection_anchor = @min(anchor, text_input.text.len);
+            }
+            if (text_input.composition.len > max_composition_bytes) return error.TextTooLong;
+            @memcpy(
+                self.records[record_index].composition_buffer[0..text_input.composition.len],
+                text_input.composition,
+            );
+            text_input.composition = self.records[record_index].composition_buffer[0..text_input.composition.len];
+            initial_composition_len = text_input.composition.len;
+        }
+
+        const content_size = switch (widget) {
+            .label, .button, .text_input, .scroll_list => self.measureWidget(widget),
             .none, .panel => spec.content_size,
         };
         const layout_id = self.layout_engine.createNode(spec.style, content_size) catch |err| switch (err) {
@@ -347,11 +400,17 @@ pub const App = struct {
             .active = true,
             .scene_id = scene_id,
             .layout_id = layout_id,
-            .widget = spec.widget,
+            .widget = widget,
             .action = spec.action,
             .content_size = content_size,
+            .text_len = initial_text_len,
+            .composition_len = initial_composition_len,
         };
         return scene_id;
+    }
+
+    pub fn setClipboard(self: *App, clipboard: Clipboard) void {
+        self.clipboard = clipboard;
     }
 
     fn deactivateSubtree(self: *App, id: core.NodeId) void {
@@ -383,7 +442,99 @@ pub const App = struct {
         }
     }
 
-    pub fn setText(self: *App, node: core.NodeId, text_value: []const u8) error{InvalidNode}!void {
+    fn textInputPtr(self: *App, index: usize) ?*controls.TextInput {
+        if (index >= self.records.len) return null;
+        return switch (self.records[index].widget) {
+            .text_input => |*text_input| text_input,
+            else => null,
+        };
+    }
+
+    fn textInputConst(self: *const App, index: usize) ?*const controls.TextInput {
+        if (index >= self.records.len) return null;
+        return switch (self.records[index].widget) {
+            .text_input => |*text_input| text_input,
+            else => null,
+        };
+    }
+
+    fn ensureTextInputVisible(self: *App, index: usize) void {
+        const rec = &self.records[index];
+        const text_input = self.textInputPtr(index) orelse return;
+        const rect = self.layout_engine.rect(rec.layout_id);
+        text_input.ensureCaretVisible(self.engine, rect, self.viewport.scale);
+    }
+
+    fn syncTextInputWidget(self: *App, index: usize, id: core.NodeId) void {
+        const rec = &self.records[index];
+        const text_input = self.textInputPtr(index) orelse return;
+        text_input.text = rec.text_buffer[0..rec.text_len];
+        text_input.composition = rec.composition_buffer[0..rec.composition_len];
+        text_input.clampState();
+        const size = rec.widget.measure(self.engine, self.viewport.scale);
+        rec.content_size = size;
+        self.layout_engine.setContentSize(rec.layout_id, size);
+        self.ensureTextInputVisible(index);
+        self.requestLayoutPaintSemantics(id);
+    }
+
+    /// Replaces the text at `start..end` with `replacement`, updates the caret
+    /// and selection, clears composition, and invalidates layout/paint/semantics.
+    fn replaceTextInputRange(
+        self: *App,
+        index: usize,
+        id: core.NodeId,
+        start: usize,
+        end: usize,
+        replacement: []const u8,
+    ) bool {
+        if (!std.unicode.utf8ValidateSlice(replacement)) return false;
+        var scratch: [max_text_bytes]u8 = undefined;
+        const rec = &self.records[index];
+        const clamped_start = @min(start, rec.text_len);
+        const clamped_end = @min(@max(end, clamped_start), rec.text_len);
+        const removed = clamped_end - clamped_start;
+        const next_len = rec.text_len - removed + replacement.len;
+        if (replacement.len > max_text_bytes or next_len > max_text_bytes) return false;
+        @memcpy(scratch[0..clamped_start], rec.text_buffer[0..clamped_start]);
+        @memcpy(scratch[clamped_start .. clamped_start + replacement.len], replacement);
+        const suffix_start = clamped_end;
+        const suffix_len = rec.text_len - suffix_start;
+        @memcpy(
+            scratch[clamped_start + replacement.len .. clamped_start + replacement.len + suffix_len],
+            rec.text_buffer[suffix_start .. suffix_start + suffix_len],
+        );
+        @memcpy(rec.text_buffer[0..next_len], scratch[0..next_len]);
+        rec.text_len = next_len;
+        rec.composition_len = 0;
+        if (self.textInputPtr(index)) |text_input| {
+            text_input.cursor = clamped_start + replacement.len;
+            text_input.selection_anchor = null;
+        }
+        self.syncTextInputWidget(index, id);
+        return true;
+    }
+
+    fn deleteTextInputRange(self: *App, index: usize, id: core.NodeId, start: usize, end: usize) bool {
+        if (start >= end) return false;
+        return self.replaceTextInputRange(index, id, start, end, "");
+    }
+
+    fn clearTextInputComposition(self: *App, index: usize, id: core.NodeId, request: bool) void {
+        const rec = &self.records[index];
+        if (rec.composition_len == 0) {
+            if (self.textInputPtr(index)) |text_input| {
+                if (text_input.composition.len == 0) return;
+            }
+        }
+        rec.composition_len = 0;
+        if (self.textInputPtr(index)) |text_input| {
+            text_input.composition = "";
+        }
+        if (request) self.requestPaintSemantics(id);
+    }
+
+    pub fn setText(self: *App, node: core.NodeId, text_value: []const u8) error{ InvalidNode, TextTooLong }!void {
         const index = self.findRecordIndex(node) orelse return error.InvalidNode;
         const rec = &self.records[index];
         switch (rec.widget) {
@@ -394,50 +545,116 @@ pub const App = struct {
                 self.layout_engine.setContentSize(rec.layout_id, size);
                 self.requestLayoutPaintSemantics(node);
             },
-            .none, .panel => {},
+            .text_input => {
+                if (text_value.len > max_text_bytes) return error.TextTooLong;
+                @memcpy(rec.text_buffer[0..text_value.len], text_value);
+                rec.text_len = text_value.len;
+                rec.composition_len = 0;
+                if (self.textInputPtr(index)) |text_input| {
+                    text_input.cursor = text_value.len;
+                    text_input.selection_anchor = null;
+                    text_input.scroll_x = 0;
+                }
+                self.syncTextInputWidget(index, node);
+            },
+            .none, .panel, .scroll_list => {},
         }
+    }
+
+    /// Returns a copy of the scroll-list state for `node`, or null when the
+    /// node is not a scroll list. Item slices borrow the caller's storage.
+    pub fn scrollListState(self: *App, node: core.NodeId) ?controls.ScrollList {
+        const index = self.findRecordIndex(node) orelse return null;
+        const list = self.records[index].widget.asScrollListConst() orelse return null;
+        return list.*;
+    }
+
+    /// Returns a copy of the text-input state for `node`, or null when the node
+    /// is not a text input. The returned slices borrow App storage.
+    pub fn textInputState(self: *App, node: core.NodeId) ?controls.TextInput {
+        const index = self.findRecordIndex(node) orelse return null;
+        const text_input = self.textInputConst(index) orelse return null;
+        return text_input.*;
+    }
+
+    pub fn textInputText(self: *App, node: core.NodeId) ?[]const u8 {
+        const index = self.findRecordIndex(node) orelse return null;
+        if (self.textInputConst(index) == null) return null;
+        return self.records[index].text_buffer[0..self.records[index].text_len];
     }
 
     pub fn setEnabled(self: *App, node: core.NodeId, enabled: bool) error{InvalidNode}!void {
         const index = self.findRecordIndex(node) orelse return error.InvalidNode;
         const rec = &self.records[index];
-        switch (rec.widget) {
-            .button => |*button| {
-                if (!button.setEnabled(enabled)) return;
-                if (!enabled) {
-                    _ = self.input_state.loseFocus(node);
-                    _ = self.input_state.loseCapture(node);
+        const changed = switch (rec.widget) {
+            .button => |*button| button.setEnabled(enabled),
+            .text_input => |*text_input| blk: {
+                const did_change = text_input.setEnabled(enabled);
+                if (did_change and !enabled) {
+                    rec.composition_len = 0;
+                    text_input.composition = "";
                 }
-                self.requestPaintSemantics(node);
-                self.rebuildHitTargets();
+                break :blk did_change;
             },
-            else => {},
+            .scroll_list => |*list| list.setEnabled(enabled),
+            else => false,
+        };
+        if (!changed) return;
+        if (!enabled) {
+            _ = self.input_state.loseFocus(node);
+            _ = self.input_state.loseCapture(node);
         }
+        self.requestPaintSemantics(node);
+        self.rebuildHitTargets();
     }
 
-    fn clearSubtreeButtonStates(self: *App, id: core.NodeId) void {
+    fn clearSubtreeInteractionStates(self: *App, id: core.NodeId) void {
         if (self.findRecordIndex(id)) |index| {
             const rec = &self.records[index];
-            if (rec.widget.asButton()) |button| {
-                var changed = false;
-                if (button.hovered) {
-                    button.hovered = false;
-                    changed = true;
-                }
-                if (button.pressed) {
-                    button.pressed = false;
-                    changed = true;
-                }
-                if (button.focused) {
-                    button.focused = false;
-                    changed = true;
-                }
-                if (changed) self.requestPaintSemantics(id);
+            var changed = false;
+            switch (rec.widget) {
+                .button => |*button| {
+                    if (button.hovered) {
+                        button.hovered = false;
+                        changed = true;
+                    }
+                    if (button.pressed) {
+                        button.pressed = false;
+                        changed = true;
+                    }
+                    if (button.focused) {
+                        button.focused = false;
+                        changed = true;
+                    }
+                },
+                .text_input => |*text_input| {
+                    if (text_input.focused) {
+                        text_input.focused = false;
+                        changed = true;
+                    }
+                    if (text_input.selection_anchor != null) {
+                        text_input.selection_anchor = null;
+                        changed = true;
+                    }
+                    if (rec.composition_len > 0) {
+                        rec.composition_len = 0;
+                        text_input.composition = "";
+                        changed = true;
+                    }
+                },
+                .scroll_list => |*list| {
+                    if (list.focused) {
+                        list.focused = false;
+                        changed = true;
+                    }
+                },
+                else => {},
             }
+            if (changed) self.requestPaintSemantics(id);
         }
         var child = self.scene.firstChild(id) catch null;
         while (child) |child_id| : (child = self.scene.nextSibling(child_id) catch null) {
-            self.clearSubtreeButtonStates(child_id);
+            self.clearSubtreeInteractionStates(child_id);
         }
     }
 
@@ -447,7 +664,7 @@ pub const App = struct {
         if (current == visible) return;
         self.scene.setVisible(node, visible) catch return error.InvalidNode;
         if (!visible) {
-            self.clearSubtreeButtonStates(node);
+            self.clearSubtreeInteractionStates(node);
             if (self.input_state.focusedNode()) |focused| {
                 if (!self.isEffectivelyVisible(focused)) _ = self.input_state.loseFocus(focused);
             }
@@ -513,13 +730,19 @@ pub const App = struct {
         return true;
     }
 
+    fn widgetInteractive(widget: controls.Widget) bool {
+        return switch (widget) {
+            .button => |button| button.enabled,
+            .text_input => |text_input| text_input.enabled,
+            .scroll_list => |list| list.enabled,
+            else => false,
+        };
+    }
+
     fn isInputEligible(self: *const App, id: core.NodeId) bool {
         const index = self.findRecordIndex(id) orelse return false;
         if (!self.isEffectivelyVisible(id)) return false;
-        return switch (self.records[index].widget) {
-            .button => |button| button.enabled,
-            else => false,
-        };
+        return widgetInteractive(self.records[index].widget);
     }
 
     fn eligibleCallback(context: ?*const anyopaque, id: core.NodeId) bool {
@@ -540,11 +763,7 @@ pub const App = struct {
         if (!visible) return;
         if (self.findRecordIndex(id)) |index| {
             const rec = &self.records[index];
-            const is_button = switch (rec.widget) {
-                .button => |button| button.enabled,
-                else => false,
-            };
-            if (is_button and self.hit_target_count < max_hit_targets) {
+            if (widgetInteractive(rec.widget) and self.hit_target_count < max_hit_targets) {
                 self.hit_targets[self.hit_target_count] = .{
                     .id = id,
                     .bounds = self.layout_engine.rect(rec.layout_id),
@@ -610,6 +829,22 @@ pub const App = struct {
         });
         self.rebuildHitTargets();
         self.consumeLayoutRequests();
+        for (0..self.records.len) |index| {
+            const rec = &self.records[index];
+            if (!rec.active) continue;
+            const id = rec.scene_id orelse continue;
+            const rect = self.layout_engine.rect(rec.layout_id);
+            if (self.textInputPtr(index)) |text_input| {
+                const before = text_input.scroll_x;
+                text_input.ensureCaretVisible(self.engine, rect, self.viewport.scale);
+                if (text_input.scroll_x != before) self.requestPaintSemantics(id);
+            } else if (rec.widget.asScrollList()) |list| {
+                const before = list.scroll_y;
+                list.clampScroll(rect);
+                _ = list.ensureSelectedVisible(rect);
+                if (list.scroll_y != before) self.requestPaintSemantics(id);
+            }
+        }
         if (result.changed) self.requestAll(false, true, true);
     }
 
@@ -661,11 +896,7 @@ pub const App = struct {
         const visible = self.scene.isVisible(id) catch return;
         if (!visible) return;
         if (self.findRecordIndex(id)) |index| {
-            const is_button = switch (self.records[index].widget) {
-                .button => |button| button.enabled,
-                else => false,
-            };
-            if (is_button and count.* < chain.len) {
+            if (widgetInteractive(self.records[index].widget) and count.* < chain.len) {
                 chain[count.*] = id;
                 count.* += 1;
             }
@@ -676,35 +907,54 @@ pub const App = struct {
         }
     }
 
+    fn setWidgetFocused(self: *App, id: core.NodeId, focused: bool) void {
+        const index = self.findRecordIndex(id) orelse return;
+        const rec = &self.records[index];
+        var changed = false;
+        switch (rec.widget) {
+            .button => |*button| changed = button.setFocused(focused),
+            .text_input => |*text_input| {
+                changed = text_input.setFocused(focused);
+                if (changed and !focused) {
+                    if (rec.composition_len > 0) {
+                        rec.composition_len = 0;
+                        text_input.composition = "";
+                        changed = true;
+                    }
+                    if (text_input.selection_anchor != null) {
+                        text_input.selection_anchor = null;
+                        changed = true;
+                    }
+                }
+                if (changed and focused) self.ensureTextInputVisible(index);
+            },
+            .scroll_list => |*list| {
+                changed = list.setFocused(focused);
+                if (changed and focused) {
+                    const rect = self.layout_engine.rect(rec.layout_id);
+                    _ = list.ensureSelectedVisible(rect);
+                }
+            },
+            else => {},
+        }
+        if (changed) self.requestPaintSemantics(id);
+    }
+
     fn focusNode(self: *App, id: core.NodeId) bool {
         const old = self.input_state.focusedNode();
         if (old) |old_id| {
             if (old_id.eql(id)) return false;
         }
         if (!self.input_state.focus(id, self.validator())) return false;
-        if (old) |old_id| {
-            if (self.findRecordIndex(old_id)) |index| {
-                if (self.records[index].widget.asButton()) |button| {
-                    if (button.setFocused(false)) self.requestPaintSemantics(old_id);
-                }
-            }
-        }
-        if (self.findRecordIndex(id)) |index| {
-            if (self.records[index].widget.asButton()) |button| {
-                if (button.setFocused(true)) self.requestPaintSemantics(id);
-            }
-        }
+        if (old) |old_id| self.setWidgetFocused(old_id, false);
+        self.setWidgetFocused(id, true);
         return true;
     }
 
     fn clearFocus(self: *App) bool {
         const old = self.input_state.focusedNode() orelse return false;
         self.input_state.clearFocus();
-        if (self.findRecordIndex(old)) |index| {
-            if (self.records[index].widget.asButton()) |button| {
-                if (button.setFocused(false)) self.requestPaintSemantics(old);
-            }
-        }
+        self.setWidgetFocused(old, false);
         return true;
     }
 
@@ -726,6 +976,43 @@ pub const App = struct {
             }
         }
         return hovered != null or changed;
+    }
+
+    fn caretForPointer(self: *const App, index: usize, position: geometry.Point) usize {
+        const text_input = self.textInputConst(index) orelse return 0;
+        const content = text_input.contentRect(self.layout_engine.rect(self.records[index].layout_id));
+        return text_input.caretFromX(self.engine, position.x - content.x, self.viewport.scale);
+    }
+
+    fn updateTextInputCaretFromPointer(
+        self: *App,
+        index: usize,
+        id: core.NodeId,
+        position: geometry.Point,
+        select_anchor: bool,
+    ) bool {
+        const text_input = self.textInputPtr(index) orelse return false;
+        if (!text_input.enabled) return false;
+        const caret = self.caretForPointer(index, position);
+        var changed = false;
+        if (text_input.cursor != caret) {
+            text_input.cursor = caret;
+            changed = true;
+        }
+        if (select_anchor) {
+            if (text_input.selection_anchor == null) {
+                text_input.selection_anchor = caret;
+                changed = true;
+            }
+        } else if (text_input.selection_anchor != null) {
+            text_input.selection_anchor = null;
+            changed = true;
+        }
+        if (changed) {
+            self.ensureTextInputVisible(index);
+            self.requestPaintSemantics(id);
+        }
+        return changed;
     }
 
     pub fn pointer(self: *App, event: input.PointerEvent) bool {
@@ -752,16 +1039,43 @@ pub const App = struct {
                         if (button.setHovered(true)) changed = true;
                         if (button.setPressed(true)) changed = true;
                         if (changed) self.requestPaintSemantics(target);
+                    } else if (self.textInputPtr(index) != null) {
+                        // Clicking places the caret and starts a potential drag
+                        // selection anchored at that position.
+                        _ = self.updateTextInputCaretFromPointer(index, target, event.position, false);
+                        if (self.textInputPtr(index)) |text_input| {
+                            const caret = self.caretForPointer(index, event.position);
+                            text_input.cursor = caret;
+                            text_input.selection_anchor = caret;
+                            self.ensureTextInputVisible(index);
+                            self.requestPaintSemantics(target);
+                        }
+                    } else if (self.records[index].widget.asScrollList()) |list| {
+                        const rect = self.layout_engine.rect(self.records[index].layout_id);
+                        if (list.rowAtPoint(rect, event.position)) |row| {
+                            _ = list.setSelected(row);
+                            _ = list.ensureSelectedVisible(rect);
+                            self.requestPaintSemantics(target);
+                        }
                     }
                 }
                 return true;
             },
             .move => {
+                const captured = self.input_state.capturedNode();
                 _ = self.input_state.dispatch(
                     self.hitTargets(),
                     self.validator(),
                     .{ .pointer = event },
                 );
+                if (captured) |target| {
+                    if (self.findRecordIndex(target)) |index| {
+                        if (self.textInputPtr(index) != null) {
+                            _ = self.updateTextInputCaretFromPointer(index, target, event.position, true);
+                            return true;
+                        }
+                    }
+                }
                 return self.updateHover(event.position);
             },
             .up => {
@@ -782,6 +1096,18 @@ pub const App = struct {
                                 if (button.setPressed(false)) self.requestPaintSemantics(target);
                                 return true;
                             }
+                        }
+                        if (self.textInputPtr(index) != null) {
+                            _ = self.updateTextInputCaretFromPointer(index, target, event.position, true);
+                            if (self.textInputPtr(index)) |text_input| {
+                                if (text_input.selection_anchor) |anchor| {
+                                    if (anchor == text_input.cursor) {
+                                        text_input.selection_anchor = null;
+                                    }
+                                }
+                            }
+                            self.requestPaintSemantics(target);
+                            return true;
                         }
                     }
                 }
@@ -813,6 +1139,15 @@ pub const App = struct {
                                 self.requestPaintSemantics(id);
                             }
                         },
+                        .text_input => |*text_input| {
+                            if (text_input.selection_anchor) |anchor| {
+                                if (anchor == text_input.cursor) {
+                                    text_input.selection_anchor = null;
+                                    changed = true;
+                                    self.requestPaintSemantics(id);
+                                }
+                            }
+                        },
                         else => {},
                     }
                 }
@@ -826,11 +1161,259 @@ pub const App = struct {
             self.hitTargets(),
             self.validator(),
             .{ .scroll = event },
-        );
-        return routed != null;
+        ) orelse return false;
+        if (self.findRecordIndex(routed.target)) |index| {
+            if (self.records[index].widget.asScrollList()) |list| {
+                const rect = self.layout_engine.rect(self.records[index].layout_id);
+                if (list.scrollBy(event.delta.y, rect)) {
+                    self.requestPaintSemantics(routed.target);
+                }
+                return true;
+            }
+        }
+        return true;
+    }
+
+    fn copySelection(self: *App, node: core.NodeId) bool {
+        const index = self.findRecordIndex(node) orelse return false;
+        const text_input = self.textInputPtr(index) orelse return false;
+        const write = self.clipboard.write orelse return false;
+        const sel = text_input.selection();
+        if (sel.isEmpty()) return false;
+        const rec = &self.records[index];
+        const start = @min(sel.start, rec.text_len);
+        const end = @min(sel.end, rec.text_len);
+        if (start >= end) return false;
+        write(self.clipboard.context, rec.text_buffer[start..end]);
+        return true;
+    }
+
+    fn cutSelection(self: *App, node: core.NodeId) bool {
+        const index = self.findRecordIndex(node) orelse return false;
+        const text_input = self.textInputPtr(index) orelse return false;
+        const sel = text_input.selection();
+        if (sel.isEmpty()) return false;
+        if (!self.copySelection(node)) return false;
+        return self.deleteTextInputRange(index, node, sel.start, sel.end);
+    }
+
+    fn pasteClipboard(self: *App, node: core.NodeId) bool {
+        const index = self.findRecordIndex(node) orelse return false;
+        const read = self.clipboard.read orelse return false;
+        var scratch: [max_text_bytes]u8 = undefined;
+        const slice = read(self.clipboard.context, scratch[0..]) orelse return false;
+        if (slice.len > max_text_bytes) return false;
+        var owned: [max_text_bytes]u8 = undefined;
+        @memcpy(owned[0..slice.len], slice);
+        return self.insertTextInputText(index, node, owned[0..slice.len]);
+    }
+
+    fn selectAllText(self: *App, node: core.NodeId) bool {
+        const index = self.findRecordIndex(node) orelse return false;
+        const text_input = self.textInputPtr(index) orelse return false;
+        const length = self.records[index].text_len;
+        text_input.cursor = length;
+        text_input.selection_anchor = 0;
+        self.ensureTextInputVisible(index);
+        self.requestPaintSemantics(node);
+        return true;
+    }
+
+    fn insertTextInputText(self: *App, index: usize, id: core.NodeId, bytes: []const u8) bool {
+        if (bytes.len == 0) return false;
+        const text_input = self.textInputPtr(index) orelse return false;
+        if (!text_input.enabled or !self.isEffectivelyVisible(id)) return false;
+        if (std.mem.indexOfAny(u8, bytes, "\r\n") != null) return false;
+        const sel = text_input.selection();
+        return self.replaceTextInputRange(index, id, sel.start, sel.end, bytes);
+    }
+
+    fn moveTextInputCaret(
+        self: *App,
+        index: usize,
+        id: core.NodeId,
+        next_cursor: usize,
+        extend_selection: bool,
+    ) bool {
+        const text_input = self.textInputPtr(index) orelse return false;
+        const length = self.records[index].text_len;
+        const clamped = @min(next_cursor, length);
+        var changed = false;
+        if (extend_selection) {
+            if (text_input.selection_anchor == null) {
+                text_input.selection_anchor = text_input.cursor;
+                changed = true;
+            }
+        } else if (text_input.selection_anchor != null) {
+            text_input.selection_anchor = null;
+            changed = true;
+        }
+        if (text_input.cursor != clamped) {
+            text_input.cursor = clamped;
+            changed = true;
+        }
+        if (changed) {
+            self.ensureTextInputVisible(index);
+            self.requestPaintSemantics(id);
+        }
+        return changed or extend_selection;
+    }
+
+    fn handleTextInputKey(self: *App, node: core.NodeId, event: input.KeyEvent) bool {
+        const index = self.findRecordIndex(node) orelse return false;
+        const text_input = self.textInputPtr(index) orelse return false;
+        if (event.phase != .down or !text_input.enabled or !self.isEffectivelyVisible(node)) return false;
+        const command = event.modifiers.meta or event.modifiers.control;
+        const extend_selection = event.modifiers.shift;
+
+        switch (event.key) {
+            .character => |codepoint| {
+                if (command) {
+                    if (codepoint == 'a' or codepoint == 'A') {
+                        _ = self.selectAllText(node);
+                        return true;
+                    }
+                    if (codepoint == 'c' or codepoint == 'C') {
+                        _ = self.copySelection(node);
+                        return true;
+                    }
+                    if (codepoint == 'x' or codepoint == 'X') {
+                        _ = self.cutSelection(node);
+                        return true;
+                    }
+                    if (codepoint == 'v' or codepoint == 'V') {
+                        _ = self.pasteClipboard(node);
+                        return true;
+                    }
+                    return false;
+                }
+                var encoded: [4]u8 = undefined;
+                const length = std.unicode.utf8Encode(codepoint, &encoded) catch return false;
+                return self.insertTextInputText(index, node, encoded[0..length]);
+            },
+            .named => |named| switch (named) {
+                .tab, .escape => return false,
+                .space => {
+                    if (command) return false;
+                    return self.insertTextInputText(index, node, " ");
+                },
+                .enter => {
+                    if (command) return false;
+                    if (self.records[index].action) |action| {
+                        action.callback(action.context, node);
+                    }
+                    return true;
+                },
+                .left => {
+                    const sel = text_input.selection();
+                    var next_cursor: usize = text_input.cursor;
+                    if (!extend_selection and !sel.isEmpty()) {
+                        next_cursor = sel.start;
+                    } else {
+                        next_cursor = controls.previousUtf8Boundary(
+                            self.records[index].text_buffer[0..self.records[index].text_len],
+                            text_input.cursor,
+                        );
+                    }
+                    return self.moveTextInputCaret(index, node, next_cursor, extend_selection);
+                },
+                .right => {
+                    const sel = text_input.selection();
+                    var next_cursor: usize = text_input.cursor;
+                    if (!extend_selection and !sel.isEmpty()) {
+                        next_cursor = sel.end;
+                    } else {
+                        next_cursor = controls.nextUtf8Boundary(
+                            self.records[index].text_buffer[0..self.records[index].text_len],
+                            text_input.cursor,
+                        );
+                    }
+                    return self.moveTextInputCaret(index, node, next_cursor, extend_selection);
+                },
+                .home => return self.moveTextInputCaret(index, node, 0, extend_selection),
+                .end => {
+                    const length = self.records[index].text_len;
+                    return self.moveTextInputCaret(index, node, length, extend_selection);
+                },
+                .backspace => {
+                    const sel = text_input.selection();
+                    if (!sel.isEmpty()) {
+                        return self.deleteTextInputRange(index, node, sel.start, sel.end);
+                    }
+                    if (text_input.cursor == 0) return true;
+                    const source = self.records[index].text_buffer[0..self.records[index].text_len];
+                    const start = controls.previousUtf8Boundary(source, text_input.cursor);
+                    return self.deleteTextInputRange(index, node, start, text_input.cursor);
+                },
+                .delete => {
+                    const sel = text_input.selection();
+                    if (!sel.isEmpty()) {
+                        return self.deleteTextInputRange(index, node, sel.start, sel.end);
+                    }
+                    const length = self.records[index].text_len;
+                    if (text_input.cursor >= length) return true;
+                    const source = self.records[index].text_buffer[0..length];
+                    const end = controls.nextUtf8Boundary(source, text_input.cursor);
+                    return self.deleteTextInputRange(index, node, text_input.cursor, end);
+                },
+                else => return false,
+            },
+        }
+    }
+
+    fn handleScrollListKey(self: *App, node: core.NodeId, event: input.KeyEvent) bool {
+        const index = self.findRecordIndex(node) orelse return false;
+        const list = self.records[index].widget.asScrollList() orelse return false;
+        if (event.phase != .down or !list.enabled or !self.isEffectivelyVisible(node)) return false;
+        switch (event.key) {
+            .named => |named| switch (named) {
+                .tab, .escape => return false,
+                .up, .down, .page_up, .page_down, .home, .end => {
+                    if (list.items.len == 0) return true;
+                    const rect = self.layout_engine.rect(self.records[index].layout_id);
+                    const content = list.contentRect(rect);
+                    const rows_fit = if (paint.isDrawableRect(content))
+                        @max(1, @as(usize, @intFromFloat(@floor(content.height / list.rowHeight()))))
+                    else
+                        1;
+                    const last = list.items.len - 1;
+                    const current = list.selected orelse if (named == .up or named == .end) last else 0;
+                    const next = switch (named) {
+                        .up => if (current > 0) current - 1 else 0,
+                        .down => if (current < last) current + 1 else last,
+                        .page_up => current -| rows_fit,
+                        .page_down => @min(last, current +| rows_fit),
+                        .home => 0,
+                        .end => last,
+                        else => current,
+                    };
+                    const changed = list.setSelected(next);
+                    const scrolled = list.ensureSelectedVisible(rect);
+                    if (changed or scrolled) self.requestPaintSemantics(node);
+                    return true;
+                },
+                .enter, .space => {
+                    if (self.records[index].action) |action| {
+                        action.callback(action.context, node);
+                    }
+                    return true;
+                },
+                else => return false,
+            },
+            .character => return false,
+        }
     }
 
     pub fn key(self: *App, event: input.KeyEvent) bool {
+        if (self.input_state.focusedNode()) |focused| {
+            if (self.findRecordIndex(focused)) |index| {
+                if (self.textInputPtr(index) != null) {
+                    if (self.handleTextInputKey(focused, event)) return true;
+                } else if (self.records[index].widget.asScrollList() != null) {
+                    if (self.handleScrollListKey(focused, event)) return true;
+                }
+            }
+        }
         const action = input.actionForKey(event) orelse return false;
         switch (action) {
             .focus_next, .focus_previous => {
@@ -845,20 +1428,12 @@ pub const App = struct {
                     self.input_state.focusPrevious(chain[0..count], self.validator(), .wrap);
                 if (old) |old_id| {
                     if (next == null or !next.?.eql(old_id)) {
-                        if (self.findRecordIndex(old_id)) |index| {
-                            if (self.records[index].widget.asButton()) |button| {
-                                if (button.setFocused(false)) {
-                                    self.requestPaintSemantics(old_id);
-                                }
-                            }
-                        }
+                        self.setWidgetFocused(old_id, false);
                     }
                 }
                 if (next) |next_id| {
-                    if (self.findRecordIndex(next_id)) |index| {
-                        if (self.records[index].widget.asButton()) |button| {
-                            if (button.setFocused(true)) self.requestPaintSemantics(next_id);
-                        }
+                    if (old == null or !next_id.eql(old.?)) {
+                        self.setWidgetFocused(next_id, true);
                     }
                 }
                 return true;
@@ -872,6 +1447,14 @@ pub const App = struct {
     }
 
     pub fn text(self: *App, event: input.TextEvent) bool {
+        if (self.input_state.focusedNode()) |focused| {
+            if (self.findRecordIndex(focused)) |index| {
+                if (self.textInputPtr(index) != null) {
+                    if (!self.isEffectivelyVisible(focused)) return false;
+                    return self.insertTextInputText(index, focused, event.text);
+                }
+            }
+        }
         const routed = self.input_state.dispatch(
             self.hitTargets(),
             self.validator(),
@@ -881,12 +1464,64 @@ pub const App = struct {
     }
 
     pub fn composition(self: *App, event: input.CompositionEvent) bool {
+        if (self.input_state.focusedNode()) |focused| {
+            if (self.findRecordIndex(focused)) |index| {
+                if (self.textInputPtr(index) != null) {
+                    return self.handleTextInputComposition(index, focused, event);
+                }
+            }
+        }
         const routed = self.input_state.dispatch(
             self.hitTargets(),
             self.validator(),
             .{ .composition = event },
         );
         return routed != null;
+    }
+
+    fn handleTextInputComposition(
+        self: *App,
+        index: usize,
+        id: core.NodeId,
+        event: input.CompositionEvent,
+    ) bool {
+        const text_input = self.textInputPtr(index) orelse return false;
+        if (!text_input.enabled or !self.isEffectivelyVisible(id)) return false;
+        switch (event.phase) {
+            .start, .update => {
+                if (!std.unicode.utf8ValidateSlice(event.text)) return false;
+                if (event.text.len > max_composition_bytes) return false;
+                const rec = &self.records[index];
+                @memcpy(rec.composition_buffer[0..event.text.len], event.text);
+                rec.composition_len = event.text.len;
+                text_input.composition = rec.composition_buffer[0..rec.composition_len];
+                const size = rec.widget.measure(self.engine, self.viewport.scale);
+                rec.content_size = size;
+                self.layout_engine.setContentSize(rec.layout_id, size);
+                self.ensureTextInputVisible(index);
+                self.requestLayoutPaintSemantics(id);
+                return true;
+            },
+            .commit => {
+                if (event.text.len > 0) {
+                    if (!std.unicode.utf8ValidateSlice(event.text)) {
+                        self.clearTextInputComposition(index, id, true);
+                        return false;
+                    }
+                    if (event.text.len > max_text_bytes) return false;
+                    const sel = text_input.selection();
+                    const changed = self.replaceTextInputRange(index, id, sel.start, sel.end, event.text);
+                    if (!changed) self.clearTextInputComposition(index, id, true);
+                    return true;
+                }
+                self.clearTextInputComposition(index, id, true);
+                return true;
+            },
+            .cancel => {
+                self.clearTextInputComposition(index, id, true);
+                return true;
+            },
+        }
     }
 
     /// Activates an enabled, visible button: clears the pressed flag, requests
@@ -913,10 +1548,19 @@ pub const App = struct {
         if (!visible) return;
         if (self.findRecordIndex(id)) |index| {
             const rec = &self.records[index];
+            const rect = self.layout_engine.rect(rec.layout_id);
+            const clip = self.layout_engine.clipRect(rec.layout_id);
             try rec.widget.emitBackground(
                 &self.commands,
-                self.layout_engine.rect(rec.layout_id),
-                self.layout_engine.clipRect(rec.layout_id),
+                rect,
+                clip,
+                self.viewport.scale,
+            );
+            try rec.widget.emitDecorations(
+                self.engine,
+                &self.commands,
+                rect,
+                clip,
                 self.viewport.scale,
             );
         }
@@ -1813,4 +2457,282 @@ test "callbacks may mutate text visibility and destroy their own node" {
     try app.render(pixels[0..], 200, 180, 200 * 4);
     try testing.expect(!app.needsPaint());
     try testing.expect(!app.needsSemantics());
+}
+
+const TestClipboard = struct {
+    buffer: [max_text_bytes]u8 = undefined,
+    len: usize = 0,
+    writes: usize = 0,
+
+    fn write(context: ?*anyopaque, text: []const u8) void {
+        const self: *TestClipboard = @ptrCast(@alignCast(context.?));
+        const n = @min(text.len, self.buffer.len);
+        @memcpy(self.buffer[0..n], text[0..n]);
+        self.len = n;
+        self.writes += 1;
+    }
+
+    fn read(context: ?*anyopaque, out: []u8) ?[]const u8 {
+        const self: *TestClipboard = @ptrCast(@alignCast(context.?));
+        if (self.len == 0) return null;
+        const n = @min(self.len, out.len);
+        @memcpy(out[0..n], self.buffer[0..n]);
+        return out[0..n];
+    }
+
+    fn clipboard(self: *TestClipboard) Clipboard {
+        return .{ .context = @ptrCast(self), .write = &write, .read = &read };
+    }
+};
+
+fn textInputSpec(style: layout_mod.Style, text: []const u8, placeholder: []const u8) NodeSpec {
+    return .{
+        .widget = .{ .text_input = controls.TextInput.init(text, placeholder, .{
+            .font_size = 16,
+            .height = 36,
+            .min_width = 120,
+        }) },
+        .style = style,
+        .content_size = .{},
+    };
+}
+
+test "text input inserts edits selects and navigates Unicode text" {
+    var bitmap = font.BitmapEngine.init();
+    var app: App = undefined;
+    try app.init(bitmap.engine(), .{
+        .direction = .column,
+        .padding = Edges.all(5),
+        .gap = 5,
+    }, paint.Color.rgb(2, 4, 8));
+    defer app.deinit();
+    app.resize(240, 120, 240, 120, 1);
+
+    const field = try app.create(app.rootId(), textInputSpec(.{ .width = .{ .fixed = 200 } }, "ab", "Name"));
+    app.layout();
+    try testing.expectEqualStrings("ab", app.textInputText(field).?);
+    const tab_down: input.KeyEvent = .{ .phase = .down, .key = .{ .named = .tab } };
+    const escape_down: input.KeyEvent = .{ .phase = .down, .key = .{ .named = .escape } };
+    try testing.expect(app.key(tab_down));
+    try testing.expect(app.focusedNode().?.eql(field));
+    try testing.expect(app.textInputState(field).?.focused);
+    try testing.expect(app.textInputState(field).?.cursor == 2);
+
+    // Text insertion and UTF-8 cursor movement/deletion.
+    try testing.expect(app.text(.{ .text = "中" }));
+    try testing.expectEqualStrings("ab中", app.textInputText(field).?);
+    try testing.expectEqual(@as(usize, 5), app.textInputState(field).?.cursor);
+    const left: input.KeyEvent = .{ .phase = .down, .key = .{ .named = .left } };
+    const backspace: input.KeyEvent = .{ .phase = .down, .key = .{ .named = .backspace } };
+    const delete: input.KeyEvent = .{ .phase = .down, .key = .{ .named = .delete } };
+    try testing.expect(app.key(left));
+    try testing.expectEqual(@as(usize, 2), app.textInputState(field).?.cursor);
+    const right: input.KeyEvent = .{ .phase = .down, .key = .{ .named = .right } };
+    try testing.expect(app.key(right));
+    try testing.expectEqual(@as(usize, 5), app.textInputState(field).?.cursor);
+    try testing.expect(app.key(left));
+    try testing.expect(app.text(.{ .text = "X" }));
+    try testing.expectEqualStrings("abX中", app.textInputText(field).?);
+    try testing.expect(app.key(backspace));
+    try testing.expectEqualStrings("ab中", app.textInputText(field).?);
+    try testing.expect(app.key(left));
+    try testing.expect(app.key(delete));
+    try testing.expectEqualStrings("a中", app.textInputText(field).?);
+
+    // Shift+selection, copy/cut/paste, select all and command shortcuts.
+    const shift_left: input.KeyEvent = .{ .phase = .down, .key = .{ .named = .left }, .modifiers = .{ .shift = true } };
+    try testing.expect(app.key(shift_left));
+    const sel = app.textInputState(field).?.selection();
+    try testing.expectEqual(@as(usize, 0), sel.start);
+    try testing.expectEqual(@as(usize, 1), sel.end);
+    var clipboard_store: TestClipboard = .{};
+    app.setClipboard(clipboard_store.clipboard());
+    const cmd_c: input.KeyEvent = .{ .phase = .down, .key = .{ .character = 'c' }, .modifiers = .{ .meta = true } };
+    const cmd_x: input.KeyEvent = .{ .phase = .down, .key = .{ .character = 'x' }, .modifiers = .{ .meta = true } };
+    const cmd_v: input.KeyEvent = .{ .phase = .down, .key = .{ .character = 'v' }, .modifiers = .{ .meta = true } };
+    const cmd_a: input.KeyEvent = .{ .phase = .down, .key = .{ .character = 'a' }, .modifiers = .{ .meta = true } };
+    try testing.expect(app.key(cmd_c));
+    try testing.expectEqualStrings("a", clipboard_store.buffer[0..clipboard_store.len]);
+    try testing.expect(app.key(cmd_x));
+    try testing.expectEqualStrings("中", app.textInputText(field).?);
+    try testing.expect(app.key(cmd_v));
+    try testing.expectEqualStrings("a中", app.textInputText(field).?);
+    try testing.expect(app.key(cmd_a));
+    try testing.expect(app.textInputState(field).?.hasSelection());
+    try testing.expect(app.text(.{ .text = "Z" }));
+    try testing.expectEqualStrings("Z", app.textInputText(field).?);
+
+    // Multiline text is rejected by a single-line input; capacity errors are
+    // reported through the documented error.
+    try testing.expect(!app.text(.{ .text = "a\nb" }));
+    var long: [max_text_bytes + 1]u8 = @splat('x');
+    try testing.expectError(error.TextTooLong, app.setText(field, long[0..]));
+    try testing.expect(app.key(escape_down));
+    try testing.expect(app.focusedNode() == null);
+}
+
+test "text input pointer caret drag selection and composition preview" {
+    var bitmap = font.BitmapEngine.init();
+    var app: App = undefined;
+    try app.init(bitmap.engine(), .{
+        .direction = .column,
+        .padding = Edges.all(10),
+        .gap = 5,
+    }, paint.Color.rgb(2, 4, 8));
+    defer app.deinit();
+    app.resize(240, 120, 240, 120, 1);
+    const field = try app.create(app.rootId(), textInputSpec(.{ .width = .{ .fixed = 200 } }, "hello", ""));
+    const button = try app.create(app.rootId(), buttonSpec(.{ .width = .{ .fixed = 80 }, .height = .{ .fixed = 24 } }, null));
+    app.layout();
+    const rect = app.nodeRect(field);
+    const content = app.textInputState(field).?.contentRect(rect);
+    const mid_y = content.y + content.height / 2;
+
+    // Click near the left edge places the caret near offset zero; drag to the
+    // right selects text and release keeps a non-empty selection.
+    try testing.expect(app.pointer(.{ .phase = .down, .position = .{ .x = content.x + 1, .y = mid_y }, .button = .primary }));
+    try testing.expect(app.focusedNode().?.eql(field));
+    try testing.expectEqual(@as(usize, 0), app.textInputState(field).?.cursor);
+    try testing.expect(app.pointer(.{ .phase = .move, .position = .{ .x = content.x + 1000, .y = mid_y } }));
+    try testing.expect(app.pointer(.{ .phase = .up, .position = .{ .x = content.x + 1000, .y = mid_y }, .button = .primary }));
+    const dragged = app.textInputState(field).?.selection();
+    try testing.expect(dragged.start == 0 and dragged.end == 5);
+    try testing.expect(app.capturedNode() == null);
+
+    // Composition preview updates without committing text, then commit inserts
+    // it; cancel clears the preview.
+    try testing.expect(app.composition(.{ .phase = .start, .text = "ni" }));
+    try testing.expectEqualStrings("hello", app.textInputText(field).?);
+    try testing.expectEqualStrings("ni", app.textInputState(field).?.composition);
+    try testing.expect(app.composition(.{ .phase = .update, .text = "你" }));
+    try testing.expectEqualStrings("你", app.textInputState(field).?.composition);
+    try testing.expect(app.composition(.{ .phase = .commit, .text = "" }));
+    try testing.expectEqualStrings("hello", app.textInputText(field).?);
+    try testing.expect(app.composition(.{ .phase = .start, .text = "wo" }));
+    try testing.expect(app.composition(.{ .phase = .cancel }));
+    try testing.expectEqualStrings("", app.textInputState(field).?.composition);
+
+    // Select all then commit a real composition replacement.
+    const cmd_a: input.KeyEvent = .{ .phase = .down, .key = .{ .character = 'a' }, .modifiers = .{ .meta = true } };
+    try testing.expect(app.key(cmd_a));
+    try testing.expect(app.composition(.{ .phase = .commit, .text = "你好" }));
+    try testing.expectEqualStrings("你好", app.textInputText(field).?);
+    try testing.expectEqual(@as(usize, 6), app.textInputState(field).?.cursor);
+
+    // Tab traversal includes text input and buttons; hiding/disabling clears
+    // focus and composition and removes the input from hit targets.
+    const tab_down: input.KeyEvent = .{ .phase = .down, .key = .{ .named = .tab } };
+    try testing.expect(app.key(tab_down));
+    try testing.expect(app.focusedNode().?.eql(button));
+    try testing.expect(app.key(tab_down));
+    try testing.expect(app.focusedNode().?.eql(field));
+    try testing.expect(app.composition(.{ .phase = .start, .text = "x" }));
+    try app.setEnabled(field, false);
+    try testing.expect(app.focusedNode() == null);
+    try testing.expect(app.textInputState(field).?.composition.len == 0);
+    try app.setEnabled(field, true);
+    try testing.expect(app.pointer(.{ .phase = .down, .position = .{ .x = content.x + 10, .y = mid_y }, .button = .primary }));
+    try testing.expect(app.focusedNode().?.eql(field));
+    try app.setVisible(field, false);
+    try testing.expect(app.focusedNode() == null);
+    try testing.expect(!app.pointer(.{ .phase = .down, .position = .{ .x = content.x + 10, .y = mid_y }, .button = .primary }));
+    try app.setVisible(field, true);
+    app.layout();
+    var pixels: [240 * 120 * 4]u8 = @splat(0);
+    try app.render(pixels[0..], 240, 120, 240 * 4);
+    var saw_input = false;
+    for (app.semantics()) |entry| {
+        if (entry.node.eql(field)) {
+            saw_input = true;
+            try testing.expect(entry.role == .text_input);
+            try testing.expectEqualStrings("你好", entry.name);
+        }
+    }
+    try testing.expect(saw_input);
+}
+
+test "scroll list pointer selection keyboard navigation and wheel virtualization" {
+    const items = [_][]const u8{
+        "zero", "one", "two",   "three", "four",
+        "five", "six", "seven", "eight", "nine",
+    };
+    var bitmap = font.BitmapEngine.init();
+    var app: App = undefined;
+    try app.init(bitmap.engine(), .{
+        .direction = .column,
+        .padding = Edges.all(10),
+        .gap = 8,
+    }, paint.Color.rgb(2, 4, 8));
+    defer app.deinit();
+    app.resize(220, 140, 220, 140, 1);
+    var counter: CountContext = .{ .app = &app };
+    const list_node = try app.create(app.rootId(), .{
+        .widget = .{ .scroll_list = controls.ScrollList.init(items[0..], .{
+            .row_height = 20,
+            .padding = Edges.all(2),
+        }) },
+        .style = .{ .width = .{ .fixed = 180 }, .height = .{ .fixed = 62 } },
+        .action = .{ .context = &counter, .callback = countCallback },
+    });
+    const field = try app.create(app.rootId(), textInputSpec(.{ .width = .{ .fixed = 120 } }, "x", ""));
+    app.layout();
+    const rect = app.nodeRect(list_node);
+    const content = app.scrollListState(list_node).?.contentRect(rect);
+    try testing.expectEqual(@as(usize, 3), app.scrollListState(list_node).?.visibleRange(rect).end - app.scrollListState(list_node).?.visibleRange(rect).start);
+
+    // Pointer click selects the row under the pointer and focuses the list.
+    try testing.expect(app.pointer(.{ .phase = .down, .position = .{ .x = content.x + 5, .y = content.y + 25 }, .button = .primary }));
+    try testing.expect(app.pointer(.{ .phase = .up, .position = .{ .x = content.x + 5, .y = content.y + 25 }, .button = .primary }));
+    try testing.expect(app.focusedNode().?.eql(list_node));
+    try testing.expectEqual(@as(?usize, 1), app.scrollListState(list_node).?.selected);
+    try testing.expect(app.scrollListState(list_node).?.focused);
+
+    // Wheel scroll changes only the visible window; virtualization stays bounded.
+    const before = app.scrollListState(list_node).?.scroll_y;
+    try testing.expect(app.scroll(.{ .position = .{ .x = content.x + 5, .y = content.y + 5 }, .delta = .{ .x = 0, .y = 30 } }));
+    try testing.expect(app.scrollListState(list_node).?.scroll_y > before);
+    try testing.expect(app.needsPaint());
+    const range = app.scrollListState(list_node).?.visibleRange(rect);
+    try testing.expect(range.end - range.start <= 4);
+
+    // Keyboard navigation selects and scrolls the selected row into view;
+    // Enter invokes the optional action callback.
+    const down_key: input.KeyEvent = .{ .phase = .down, .key = .{ .named = .down } };
+    const end_key: input.KeyEvent = .{ .phase = .down, .key = .{ .named = .end } };
+    const home_key: input.KeyEvent = .{ .phase = .down, .key = .{ .named = .home } };
+    const enter_key: input.KeyEvent = .{ .phase = .down, .key = .{ .named = .enter } };
+    try testing.expect(app.key(end_key));
+    try testing.expectEqual(@as(?usize, 9), app.scrollListState(list_node).?.selected);
+    try testing.expect(app.scrollListState(list_node).?.scroll_y > 0);
+    try testing.expect(app.key(home_key));
+    try testing.expectEqual(@as(?usize, 0), app.scrollListState(list_node).?.selected);
+    try testing.expect(app.key(down_key));
+    try testing.expectEqual(@as(?usize, 1), app.scrollListState(list_node).?.selected);
+    try testing.expect(app.key(enter_key));
+    try testing.expectEqual(@as(usize, 1), counter.clicks);
+
+    // Tab order includes list and text input; disabling removes the list from
+    // focus/hit targets and clears focused state.
+    const tab_key: input.KeyEvent = .{ .phase = .down, .key = .{ .named = .tab } };
+    try testing.expect(app.key(tab_key));
+    try testing.expect(app.focusedNode().?.eql(field));
+    try testing.expect(app.key(tab_key));
+    try testing.expect(app.focusedNode().?.eql(list_node));
+    try app.setEnabled(list_node, false);
+    try testing.expect(app.focusedNode() == null);
+    try testing.expect(!app.scrollListState(list_node).?.focused);
+    try testing.expect(!app.pointer(.{ .phase = .down, .position = .{ .x = content.x + 5, .y = content.y + 5 }, .button = .primary }));
+    try app.setEnabled(list_node, true);
+    app.layout();
+    var pixels: [220 * 140 * 4]u8 = @splat(0);
+    try app.render(pixels[0..], 220, 140, 220 * 4);
+    var saw_list = false;
+    for (app.semantics()) |entry| {
+        if (entry.node.eql(list_node)) {
+            saw_list = true;
+            try testing.expect(entry.role == .list);
+            try testing.expectEqualStrings("one", entry.name);
+        }
+    }
+    try testing.expect(saw_list);
 }

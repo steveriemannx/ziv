@@ -6,10 +6,12 @@ IDs, hierarchy mutations and subtree destruction. Headless building blocks now
 include retained box layout with caching, paint commands, a deterministic
 software rasterizer, input hit testing/focus/capture, UTF-8 text measurement and
 wrapping, a borrowed font engine with a bitmap implementation, retained
-panel/label/button controls with semantic descriptions, a fixed-capacity `App`
-integration, and a host-driven runtime loop. The initial macOS example builds
-its controls with `app.App`, uses a CoreText system-font engine and is driven
-through `runtime.Runtime`; other native hosts and full interactive/IME/
+panel/label/button, single-line text-input and virtual scroll-list controls
+with semantic descriptions, a fixed-capacity `App` integration with clipboard
+hooks, and a host-driven runtime loop. The initial macOS example builds its
+controls (including a text input and 24-row virtual list) with `app.App`, uses
+a CoreText system-font engine and macOS pasteboard clipboard hooks, and is
+driven through `runtime.Runtime`; other native hosts and full interactive/IME/
 accessibility acceptance remain pending. An optional single-listener binding
 remains available for standalone nodes. The following are proposed milestones,
 not release claims. Prioritize the retained imperative path. Declarative
@@ -22,7 +24,7 @@ milestone below.
 | Invalidation, layout and host updates (headless modules and fixed-capacity App integration implemented) | Deterministic tests cover constraints, cache invalidation, scaling events, independent semantic requests, coalescing and idle waits; `app.App` associates scene records with layout slots, hit targets and semantic entries, and the macOS example drives it through `runtime.Runtime`. Dynamic capacities, damage tracking and asynchronous presentation remain planned |
 | Headless drawing (synchronous software path implemented) | Paint commands and the software renderer verify clipping, ordering, alpha blending and reproducible output; damage tracking and asynchronous resource lifetime remain planned |
 | First native host (macOS window launch with App, CoreText and Runtime implemented) | A recorded launch on macOS 27.2.1 arm64 opened the `ziv-macos` window with software presentation and idle CPU; full interactive resize, scale, input, multilingual text, IME and shutdown acceptance remains to be recorded, and other native hosts remain planned; see [Platforms](Platforms.md) |
-| First controls (panel, label and button implemented headlessly) | Keyboard focus traversal, pointer capture, enabled/hidden state, semantic entries and CoreText-backed label/button drawing exist; text editing/selection, scrolling/virtual lists, themes, accessibility actions and native bridges remain planned through public imperative APIs |
+| First controls (panel, label, button, text input and virtual list implemented headlessly) | Keyboard focus traversal, pointer capture, enabled/hidden state, semantic entries, single-line UTF-8 text editing with caret/selection/drag/clipboard, IME composition preview and fixed-row virtual list scrolling/selection exist; multi-line/rich text, themes, accessibility actions and native bridges remain planned through public imperative APIs |
 | Additional backends | Each backend documents capabilities, resource completion and [target-specific evidence](Platforms.md) |
 | Higher-level UI | Themes and routing work through imperative APIs outside the foundation |
 

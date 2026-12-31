@@ -45,9 +45,36 @@ const coretext = @import("../platform/coretext.zig");
 const macos = @import("../platform/macos.zig");
 const runtime = @import("../runtime.zig");
 
-const default_width: u32 = 720;
-const default_height: u32 = 480;
+const default_width: u32 = 760;
+const default_height: u32 = 700;
 const window_title: [:0]const u8 = "Ziv - Native Controls";
+
+const list_items = [_][]const u8{
+    "01 · Native AppKit window",
+    "02 · Retained App records and controls",
+    "03 · CoreText system font",
+    "04 · 保留式控件与系统字体",
+    "05 · Host-driven runtime loop",
+    "06 · Pointer hover, click and capture",
+    "07 · Keyboard focus traversal",
+    "08 · Text input caret and selection",
+    "09 · Cmd+C / Cmd+X / Cmd+V clipboard",
+    "10 · IME composition preview",
+    "11 · Virtual list visible rows only",
+    "12 · Mouse wheel scroll",
+    "13 · Row selection and keyboard navigation",
+    "14 · Semantic entries with roles",
+    "15 · Software RGBA presentation",
+    "16 · Full-frame rendering",
+    "17 · Resize and backing scale tracking",
+    "18 · Fixed-capacity layout slots",
+    "19 · No steady-state redraws",
+    "20 · Zero idle CPU",
+    "21 · Fixed host event queue",
+    "22 · Phase hooks: layout, semantics, paint",
+    "23 · Runtime wakeup latch",
+    "24 · macOS CoreText cascade fallback",
+};
 
 const max_queued_events = 8;
 const max_event_text = 256;
@@ -105,12 +132,17 @@ const WindowApp = struct {
 
         const root_style: layout.Style = .{
             .direction = .column,
-            .padding = geometry.Edges.all(28),
-            .gap = 16,
+            .padding = geometry.Edges.all(24),
+            .gap = 12,
             .clip = true,
         };
         try self.ui.init(self.coretext.font(), root_style, paint.Color.rgb(10, 16, 28));
         errdefer self.ui.deinit();
+        self.ui.setClipboard(.{
+            .context = @ptrCast(self),
+            .read = &clipboardRead,
+            .write = &clipboardWrite,
+        });
 
         self.runtime = try runtime.Runtime.init(hostInterface(self), hooks(self), self.event_buffer[0..]);
         errdefer self.runtime.deinit();
@@ -149,7 +181,7 @@ const WindowApp = struct {
             .style = .{
                 .direction = .column,
                 .gap = 6,
-                .padding = geometry.Edges.all(18),
+                .padding = geometry.Edges.all(14),
                 .width = .{ .percent = 100 },
             },
         });
@@ -176,24 +208,96 @@ const WindowApp = struct {
             } },
             .style = .{
                 .direction = .column,
-                .gap = 8,
-                .padding = geometry.Edges.all(18),
+                .gap = 6,
+                .padding = geometry.Edges.all(14),
                 .width = .{ .percent = 100 },
             },
         });
         _ = try self.ui.create(card, .{
             .widget = .{ .label = controls.Label.init("COUNTER", .{
                 .color = muted,
-                .font_size = 12,
+                .font_size = 11,
             }) },
             .style = .{ .width = .{ .percent = 100 } },
         });
         self.counter_node = try self.ui.create(card, .{
             .widget = .{ .label = controls.Label.init("Count: 0", .{
                 .color = paint.Color.rgb(248, 250, 252),
-                .font_size = 44,
+                .font_size = 38,
             }) },
             .style = .{ .width = .{ .percent = 100 } },
+        });
+
+        const form = try self.ui.create(root, .{
+            .widget = .{ .panel = .{
+                .fill = card_fill,
+                .border = card_border,
+                .border_width = 1,
+            } },
+            .style = .{
+                .direction = .column,
+                .gap = 6,
+                .padding = geometry.Edges.all(12),
+                .width = .{ .percent = 100 },
+            },
+        });
+        _ = try self.ui.create(form, .{
+            .widget = .{ .label = controls.Label.init("TEXT INPUT · CMD+C / X / V · IME PREVIEW", .{
+                .color = muted,
+                .font_size = 11,
+            }) },
+            .style = .{ .width = .{ .percent = 100 } },
+        });
+        _ = try self.ui.create(form, .{
+            .widget = .{ .text_input = controls.TextInput.init(
+                "",
+                "Type here, or paste with Cmd+V",
+                .{
+                    .height = 38,
+                    .font_size = 15,
+                    .fill = paint.Color.rgb(10, 18, 31),
+                    .border = paint.Color.rgb(62, 95, 134),
+                },
+            ) },
+            .style = .{ .width = .{ .percent = 100 } },
+        });
+
+        const list_panel = try self.ui.create(root, .{
+            .widget = .{ .panel = .{
+                .fill = card_fill,
+                .border = card_border,
+                .border_width = 1,
+            } },
+            .style = .{
+                .direction = .column,
+                .gap = 6,
+                .padding = geometry.Edges.all(12),
+                .width = .{ .percent = 100 },
+            },
+        });
+        _ = try self.ui.create(list_panel, .{
+            .widget = .{ .label = controls.Label.init("VIRTUAL LIST · 24 ROWS · WHEEL / ARROWS", .{
+                .color = muted,
+                .font_size = 11,
+            }) },
+            .style = .{ .width = .{ .percent = 100 } },
+        });
+        _ = try self.ui.create(list_panel, .{
+            .widget = .{ .scroll_list = .{
+                .items = list_items[0..],
+                .style = .{
+                    .fill = paint.Color.rgb(11, 19, 33),
+                    .border = paint.Color.rgb(35, 52, 78),
+                    .row_height = 26,
+                    .font_size = 14,
+                    .padding = geometry.Edges{ .top = 4, .right = 10, .bottom = 4, .left = 8 },
+                },
+                .selected = 0,
+            } },
+            .style = .{
+                .width = .{ .percent = 100 },
+                .height = .{ .fixed = 112 },
+            },
         });
 
         const actions = try self.ui.create(root, .{
@@ -610,6 +714,16 @@ fn onEvent(context: ?*anyopaque, event: macos.Event) void {
     };
 }
 
+fn clipboardWrite(context: ?*anyopaque, text: []const u8) void {
+    _ = context;
+    macos.clipboardWrite(text);
+}
+
+fn clipboardRead(context: ?*anyopaque, buffer: []u8) ?[]const u8 {
+    _ = context;
+    return macos.clipboardRead(buffer);
+}
+
 fn onIncrement(context: ?*anyopaque, node: core.NodeId) void {
     _ = node;
     const app = asWindowApp(context) orelse return;
@@ -754,4 +868,36 @@ test "extent conversion clamps and sanitizes dimensions" {
     try testing.expectEqual(std.math.maxInt(u32), extentToU32(1.0e30));
     try testing.expectEqual(@as(f32, 0), sanitizeDimension(-5, 10));
     try testing.expectEqual(@as(f32, 10), sanitizeDimension(std.math.inf(f32), 10));
+}
+
+test "example control tree fits the default viewport and exposes roles" {
+    var app: WindowApp = undefined;
+    try app.init();
+    defer app.deinit();
+    app.ui.resize(
+        @floatFromInt(default_width),
+        @floatFromInt(default_height),
+        default_width,
+        default_height,
+        1,
+    );
+    app.ui.layout();
+    app.ui.refreshSemantics();
+    var saw_input = false;
+    var saw_list = false;
+    var saw_button = false;
+    for (app.ui.semantics()) |entry| {
+        try testing.expect(entry.rect.x >= 0 and entry.rect.y >= 0);
+        try testing.expect(entry.rect.x + entry.rect.width <= @as(f32, @floatFromInt(default_width)) + 0.01);
+        try testing.expect(entry.rect.y + entry.rect.height <= @as(f32, @floatFromInt(default_height)) + 0.01);
+        switch (entry.role) {
+            .text_input => saw_input = true,
+            .list => saw_list = true,
+            .button => saw_button = true,
+            else => {},
+        }
+    }
+    try testing.expect(saw_input);
+    try testing.expect(saw_list);
+    try testing.expect(saw_button);
 }

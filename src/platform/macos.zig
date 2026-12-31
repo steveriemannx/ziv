@@ -110,6 +110,8 @@ const native = struct {
     extern "c" fn ziv_mac_window_present(window: ?*CWindow) void;
     extern "c" fn ziv_mac_window_set_title(window: ?*CWindow, title: [*:0]const u8) void;
     extern "c" fn ziv_mac_window_last_error() ?[*:0]const u8;
+    extern "c" fn ziv_mac_clipboard_read(buffer: ?[*]u8, capacity: usize) usize;
+    extern "c" fn ziv_mac_clipboard_write(text: ?[*]const u8, length: usize) void;
 };
 
 /// Logical and pixel dimensions reported by a native resize event.
@@ -242,6 +244,26 @@ pub const Window = struct {
         return std.mem.span(message);
     }
 };
+
+/// Reads the main-thread general pasteboard UTF-8 string into `buffer`,
+/// truncating to its length. Returns the borrowed copied slice or null when
+/// empty/unavailable. No allocation is performed by this wrapper.
+pub fn clipboardRead(buffer: []u8) ?[]const u8 {
+    if (buffer.len == 0) return null;
+    const length = native.ziv_mac_clipboard_read(buffer.ptr, buffer.len);
+    if (length == 0) return null;
+    return buffer[0..@min(length, buffer.len)];
+}
+
+/// Replaces the main-thread general pasteboard string with borrowed UTF-8
+/// `text`. The native side copies during the call.
+pub fn clipboardWrite(text: []const u8) void {
+    if (text.len == 0) {
+        native.ziv_mac_clipboard_write(null, 0);
+        return;
+    }
+    native.ziv_mac_clipboard_write(text.ptr, text.len);
+}
 
 /// Native event callback bridge. The native context is always the caller-owned
 /// `*EventSink`, never `*Window`, so moving a `Window` cannot leave a stale

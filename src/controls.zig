@@ -1,4 +1,5 @@
-//! Headless retained controls: panel, label, button and a `Widget` union.
+//! Headless retained controls: panel, label, button, single-line text input,
+//! virtual scroll list and a `Widget` union.
 //!
 //! This layer owns no scene, layout, input or platform resources and never
 //! allocates. Controls are plain values stored by the caller (for example in
@@ -21,10 +22,12 @@
 //!
 //! ## Borrowed data and lifetime
 //!
-//! `Semantics.name`, `Label.text` and `Button.label` are borrowed UTF-8
-//! slices. Controls never copy, allocate or free them: the caller must keep
-//! the bytes alive until the value is overwritten, destroyed or no longer
-//! used. Callbacks are not invoked by this module.
+//! `Semantics.name`, `Label.text`, `Button.label`, `TextInput.text`/placeholder/
+//! composition and `ScrollList.items` are borrowed UTF-8 slices or slices of
+//! borrowed slices. Controls never copy, allocate or free them: the caller
+//! must keep the bytes alive until the value is overwritten, destroyed or no
+//! longer used. `App` owns fixed buffers for text-input editing and points the
+//! borrowed slices at them. Callbacks are not invoked by this module.
 //!
 //! `Widget` is a tagged union copied by value; copying an owning record copies
 //! only the borrowed slices and state. No method takes or stores a pointer to
@@ -42,7 +45,7 @@ pub const Edges = geometry.Edges;
 pub const Color = paint.Color;
 
 /// Semantic role exposed by a control.
-pub const SemanticsRole = enum { generic, panel, label, button };
+pub const SemanticsRole = enum { generic, panel, label, button, text_input, list };
 
 /// Accessibility/semantic description of one control.
 ///
@@ -480,6 +483,790 @@ pub const Button = struct {
     }
 };
 
+/// Explicit style for a single-line text input. All coordinates are logical.
+pub const TextInputStyle = struct {
+    fill: Color = Color.rgb(17, 27, 44),
+    border: Color = Color.rgb(62, 95, 134),
+    focus_border: Color = Color.rgb(251, 191, 36),
+    disabled_fill: Color = Color.rgb(28, 36, 50),
+    disabled_border: Color = Color.rgb(70, 82, 100),
+    text: Color = Color.rgb(248, 250, 252),
+    placeholder: Color = Color.rgb(120, 136, 160),
+    disabled_text: Color = Color.rgb(120, 128, 140),
+    selection_fill: Color = Color.rgb(59, 130, 246).withAlpha(110),
+    caret: Color = Color.rgb(251, 191, 36),
+    composition_text: Color = Color.rgb(147, 197, 253),
+    composition_underline: Color = Color.rgb(147, 197, 253),
+    /// Logical normal border width.
+    border_width: f32 = 1,
+    /// Logical focused border width (at least one physical pixel).
+    focus_width: f32 = 2,
+    padding: Edges = .{ .top = 8, .right = 12, .bottom = 8, .left = 12 },
+    /// Preferred logical height. Non-finite or non-positive values fall back
+    /// to the text line height plus vertical padding.
+    height: f32 = 40,
+    /// Minimum logical content width. Non-finite or non-positive values use
+    /// only the measured text width.
+    min_width: f32 = 160,
+    /// Logical font size.
+    font_size: f32 = 16,
+    /// Logical caret width (never thinner than one physical pixel when drawn).
+    caret_width: f32 = 1.5,
+    /// Logical margin kept between the caret and the visible content edge.
+    scroll_padding: f32 = 4,
+};
+
+/// Byte range of the current selection. `start == end` means no selection.
+pub const TextSelection = struct {
+    start: usize,
+    end: usize,
+
+    pub fn isEmpty(self: TextSelection) bool {
+        return self.start >= self.end;
+    }
+};
+
+/// Previous UTF-8 code-point boundary at or before `index`, clamped to the
+/// text length. Invalid bytes advance one byte so callers cannot loop.
+pub fn previousUtf8Boundary(text: []const u8, index: usize) usize {
+    var cursor = @min(index, text.len);
+    if (cursor == 0) return 0;
+    cursor -= 1;
+    while (cursor > 0 and (text[cursor] & 0xC0) == 0x80) : (cursor -= 1) {}
+    return cursor;
+}
+
+/// Next UTF-8 code-point boundary after `index`, clamped to the text length.
+/// Invalid lead bytes advance one byte so callers cannot loop.
+pub fn nextUtf8Boundary(text: []const u8, index: usize) usize {
+    if (index >= text.len) return text.len;
+    const length = std.unicode.utf8ByteSequenceLength(text[index]) catch 1;
+    return @min(text.len, index + @as(usize, length));
+}
+
+/// Retained single-line text input. Text, placeholder and composition slices
+/// are borrowed from the caller; the control never copies, allocates or frees
+/// them. `App` owns the fixed buffers and keeps these slices pointing at them.
+pub const TextInput = struct {
+    text: []const u8 = "",
+    placeholder: []const u8 = "",
+    /// Preview text from an active IME composition. It borrows caller storage
+    /// and is drawn inserted over the current selection/caret.
+    composition: []const u8 = "",
+    style: TextInputStyle = .{},
+    enabled: bool = true,
+    focused: bool = false,
+    /// Byte offset of the caret within `text`.
+    cursor: usize = 0,
+    /// Selection anchor byte offset; selection spans anchor..cursor. Null means
+    /// no selection.
+    selection_anchor: ?usize = null,
+    /// Logical horizontal scroll offset keeping the caret visible.
+    scroll_x: f32 = 0,
+
+    pub fn init(text: []const u8, placeholder: []const u8, style: TextInputStyle) TextInput {
+        return .{
+            .text = text,
+            .placeholder = placeholder,
+            .style = style,
+            .cursor = text.len,
+        };
+    }
+
+    /// Replaces the borrowed text. The previous slice is not freed; cursor and
+    /// selection are clamped to the new length by the caller (or via
+    /// `clampState`).
+    pub fn setText(self: *TextInput, text: []const u8) void {
+        self.text = text;
+        self.cursor = @min(self.cursor, text.len);
+        if (self.selection_anchor) |anchor| self.selection_anchor = @min(anchor, text.len);
+    }
+
+    pub fn setPlaceholder(self: *TextInput, placeholder: []const u8) void {
+        self.placeholder = placeholder;
+    }
+
+    pub fn setStyle(self: *TextInput, style: TextInputStyle) void {
+        self.style = style;
+    }
+
+    /// Updates enabled state. Disabling clears focus and selection. Returns
+    /// true when the state changed.
+    pub fn setEnabled(self: *TextInput, enabled: bool) bool {
+        if (self.enabled == enabled) return false;
+        self.enabled = enabled;
+        if (!enabled) {
+            self.focused = false;
+            self.selection_anchor = null;
+            self.composition = "";
+        }
+        return true;
+    }
+
+    /// Updates focused state. Blurring clears the selection. Returns true when
+    /// the state changed.
+    pub fn setFocused(self: *TextInput, focused: bool) bool {
+        const next = focused and self.enabled;
+        if (self.focused == next) return false;
+        self.focused = next;
+        if (!next) self.selection_anchor = null;
+        return true;
+    }
+
+    /// Sorted byte range of the current selection, clamped to `text`.
+    pub fn selection(self: TextInput) TextSelection {
+        const length = self.text.len;
+        const cursor = @min(self.cursor, length);
+        const anchor = self.selection_anchor orelse return .{ .start = cursor, .end = cursor };
+        const clamped = @min(anchor, length);
+        if (clamped <= cursor) return .{ .start = clamped, .end = cursor };
+        return .{ .start = cursor, .end = clamped };
+    }
+
+    pub fn hasSelection(self: TextInput) bool {
+        return !self.selection().isEmpty();
+    }
+
+    /// Clamps cursor and selection to the current text length.
+    pub fn clampState(self: *TextInput) void {
+        self.cursor = @min(self.cursor, self.text.len);
+        if (self.selection_anchor) |anchor| self.selection_anchor = @min(anchor, self.text.len);
+    }
+
+    pub fn contentRect(self: TextInput, rect: Rect) Rect {
+        return rect.inset(sanitizedPadding(self.style.padding));
+    }
+
+    pub fn semantics(self: TextInput) Semantics {
+        const name = if (self.placeholder.len > 0 and self.text.len == 0)
+            self.placeholder
+        else
+            self.text;
+        return .{
+            .role = .text_input,
+            .name = name,
+            .enabled = self.enabled,
+            .focused = self.focused and self.enabled,
+        };
+    }
+
+    /// Logical content size: max(min_width, text width + padding), with the
+    /// configured height or line height + padding.
+    pub fn measure(self: TextInput, engine: font.Engine, scale: f32) Size {
+        const padding = sanitizedPadding(self.style.padding);
+        const metrics = engine.measure(self.text, self.style.font_size, safeScale(scale));
+        const text_width = finiteNonNegative(metrics.width);
+        const min_width = if (std.math.isFinite(self.style.min_width) and self.style.min_width > 0)
+            self.style.min_width
+        else
+            0;
+        const width = @max(min_width, text_width + padding.horizontal());
+        const height = if (std.math.isFinite(self.style.height) and self.style.height > 0)
+            self.style.height
+        else
+            finiteNonNegative(metrics.line_height) + padding.vertical();
+        return .{ .width = width, .height = height };
+    }
+
+    /// Emits clipped fill and border commands in physical pixels.
+    pub fn emitBackground(
+        self: TextInput,
+        commands: *paint.CommandList,
+        rect: Rect,
+        clip: Rect,
+        scale: f32,
+    ) paint.CommandList.AppendError!void {
+        if (visibleRect(rect, clip) == null) return;
+        const style = self.style;
+        const fill = if (!self.enabled) style.disabled_fill else style.fill;
+        const border = if (!self.enabled)
+            style.disabled_border
+        else if (self.focused)
+            style.focus_border
+        else
+            style.border;
+        const border_logical = if (self.focused and self.enabled) style.focus_width else style.border_width;
+        const fill_visible = fill.a != 0;
+        const border_visible = border.a != 0 and std.math.isFinite(border_logical) and border_logical > 0;
+        if (!fill_visible and !border_visible) return;
+
+        const s = safeScale(scale);
+        const physical = physicalRect(rect, s);
+        try commands.pushClip(physicalRect(clip, s));
+        errdefer commands.popClip() catch {};
+        if (fill_visible) try commands.fillRect(physical, fill);
+        if (border_visible) {
+            try commands.strokeRect(physical, border, physicalBorderWidth(border_logical, s));
+        }
+        try commands.popClip();
+    }
+
+    /// Emits selection highlight, composition underline and caret commands in
+    /// physical pixels. No-op when not focused or disabled.
+    pub fn emitDecorations(
+        self: TextInput,
+        engine: font.Engine,
+        commands: *paint.CommandList,
+        rect: Rect,
+        clip: Rect,
+        scale: f32,
+    ) paint.CommandList.AppendError!void {
+        if (!self.focused or !self.enabled) return;
+        const visible = visibleRect(rect, clip) orelse return;
+        const content = self.contentRect(rect);
+        const visible_content = content.intersection(visible) orelse return;
+        if (!paint.isDrawableRect(visible_content)) return;
+        if (!std.math.isFinite(self.style.font_size) or self.style.font_size <= 0) return;
+
+        const s = safeScale(scale);
+        const line = engine.lineMetrics(self.style.font_size, s);
+        const line_height = finiteNonNegative(line.line_height);
+        if (line_height <= 0) return;
+
+        const y = content.y + (content.height - line_height) / 2;
+        const text_x = content.x - (if (std.math.isFinite(self.scroll_x)) self.scroll_x else 0);
+        const sel = self.selection();
+        const has_composition = self.composition.len > 0;
+        const prefix_end = @min(sel.start, self.text.len);
+        const prefix_width = finiteNonNegative(engine.measure(self.text[0..prefix_end], self.style.font_size, s).width);
+
+        try commands.pushClip(physicalRect(visible_content, s));
+        errdefer commands.popClip() catch {};
+
+        var drew_any = false;
+        if (has_composition) {
+            const composition_width = finiteNonNegative(engine.measure(self.composition, self.style.font_size, s).width);
+            if (composition_width > 0 and self.style.composition_underline.a != 0) {
+                const underline_height = @max(1.0 / s, 1.0);
+                const underline = Rect{
+                    .x = text_x + prefix_width,
+                    .y = y + line_height - underline_height,
+                    .width = composition_width,
+                    .height = underline_height,
+                };
+                if (paint.isDrawableRect(underline)) {
+                    try commands.fillRect(physicalRect(underline, s), self.style.composition_underline);
+                    drew_any = true;
+                }
+            }
+            const caret_width = @max(self.safeCaretWidth(), 1.0 / s);
+            const caret = Rect{
+                .x = text_x + prefix_width + composition_width,
+                .y = y,
+                .width = caret_width,
+                .height = line_height,
+            };
+            if (paint.isDrawableRect(caret) and self.style.caret.a != 0) {
+                try commands.fillRect(physicalRect(caret, s), self.style.caret);
+                drew_any = true;
+            }
+        } else {
+            if (sel.end > sel.start and self.style.selection_fill.a != 0) {
+                const end = @min(sel.end, self.text.len);
+                const start_width = finiteNonNegative(engine.measure(self.text[0..sel.start], self.style.font_size, s).width);
+                const end_width = finiteNonNegative(engine.measure(self.text[0..end], self.style.font_size, s).width);
+                const selection_rect = Rect{
+                    .x = text_x + start_width,
+                    .y = y,
+                    .width = end_width - start_width,
+                    .height = line_height,
+                };
+                if (paint.isDrawableRect(selection_rect)) {
+                    try commands.fillRect(physicalRect(selection_rect, s), self.style.selection_fill);
+                    drew_any = true;
+                }
+            }
+            const caret_width = @max(self.safeCaretWidth(), 1.0 / s);
+            const caret = Rect{
+                .x = text_x + prefix_width,
+                .y = y,
+                .width = caret_width,
+                .height = line_height,
+            };
+            if (paint.isDrawableRect(caret) and self.style.caret.a != 0) {
+                try commands.fillRect(physicalRect(caret, s), self.style.caret);
+                drew_any = true;
+            }
+        }
+
+        if (drew_any) {
+            try commands.popClip();
+        } else {
+            // Keep balanced push/pop even when every decoration was skipped.
+            try commands.popClip();
+        }
+    }
+
+    fn safeCaretWidth(self: TextInput) f32 {
+        if (!std.math.isFinite(self.style.caret_width) or self.style.caret_width <= 0) return 1;
+        return self.style.caret_width;
+    }
+
+    /// Draws the committed text (or placeholder) and active composition
+    /// preview, clipped to the content box and node clip.
+    pub fn drawText(
+        self: TextInput,
+        engine: font.Engine,
+        surface: font.Surface,
+        rect: Rect,
+        clip: Rect,
+        scale: f32,
+    ) void {
+        const visible = visibleRect(rect, clip) orelse return;
+        const content = self.contentRect(rect);
+        const visible_content = content.intersection(visible) orelse return;
+        if (!paint.isDrawableRect(visible_content)) return;
+        if (!std.math.isFinite(self.style.font_size) or self.style.font_size <= 0) return;
+
+        const s = safeScale(scale);
+        const line = engine.lineMetrics(self.style.font_size, s);
+        const line_height = finiteNonNegative(line.line_height);
+        if (line_height <= 0) return;
+
+        const y = content.y + (content.height - line_height) / 2;
+        const text_x = content.x - (if (std.math.isFinite(self.scroll_x)) self.scroll_x else 0);
+        const color = if (self.enabled) self.style.text else self.style.disabled_text;
+        const has_composition = self.composition.len > 0;
+        if (self.text.len == 0 and !has_composition) {
+            const placeholder_color = if (self.enabled) self.style.placeholder else self.style.disabled_text;
+            if (self.placeholder.len > 0 and placeholder_color.a != 0) {
+                engine.draw(surface, self.placeholder, text_x, y, .{
+                    .size = self.style.font_size,
+                    .scale = s,
+                    .color = placeholder_color,
+                    .clip = visible_content,
+                });
+            }
+            return;
+        }
+
+        if (has_composition) {
+            const sel = self.selection();
+            const start = @min(sel.start, self.text.len);
+            const end = @min(sel.end, self.text.len);
+            const prefix = self.text[0..start];
+            const prefix_width = finiteNonNegative(engine.measure(prefix, self.style.font_size, s).width);
+            if (prefix.len > 0 and color.a != 0) {
+                engine.draw(surface, prefix, text_x, y, .{
+                    .size = self.style.font_size,
+                    .scale = s,
+                    .color = color,
+                    .clip = visible_content,
+                });
+            }
+            if (self.composition.len > 0 and self.style.composition_text.a != 0) {
+                engine.draw(surface, self.composition, text_x + prefix_width, y, .{
+                    .size = self.style.font_size,
+                    .scale = s,
+                    .color = self.style.composition_text,
+                    .clip = visible_content,
+                });
+            }
+            const composition_width = finiteNonNegative(engine.measure(self.composition, self.style.font_size, s).width);
+            const suffix = self.text[end..];
+            if (suffix.len > 0 and color.a != 0) {
+                engine.draw(surface, suffix, text_x + prefix_width + composition_width, y, .{
+                    .size = self.style.font_size,
+                    .scale = s,
+                    .color = color,
+                    .clip = visible_content,
+                });
+            }
+            return;
+        }
+
+        if (self.text.len > 0 and color.a != 0) {
+            engine.draw(surface, self.text, text_x, y, .{
+                .size = self.style.font_size,
+                .scale = s,
+                .color = color,
+                .clip = visible_content,
+            });
+        }
+    }
+
+    /// Adjusts `scroll_x` so the caret (or composition end) stays inside the
+    /// content box with `scroll_padding` margin.
+    pub fn ensureCaretVisible(self: *TextInput, engine: font.Engine, rect: Rect, scale: f32) void {
+        const content = self.contentRect(rect);
+        if (!paint.isDrawableRect(content) or !std.math.isFinite(self.style.font_size) or self.style.font_size <= 0) {
+            self.scroll_x = 0;
+            return;
+        }
+        const s = safeScale(scale);
+        const sel = self.selection();
+        const start = @min(sel.start, self.text.len);
+        const prefix_width = finiteNonNegative(engine.measure(self.text[0..start], self.style.font_size, s).width);
+        const composition_width = if (self.composition.len > 0)
+            finiteNonNegative(engine.measure(self.composition, self.style.font_size, s).width)
+        else
+            0;
+        const caret_offset = if (self.composition.len > 0)
+            prefix_width + composition_width
+        else
+            finiteNonNegative(engine.measure(self.text[0..@min(self.cursor, self.text.len)], self.style.font_size, s).width);
+        const caret_width = self.safeCaretWidth();
+        const margin = if (std.math.isFinite(self.style.scroll_padding) and self.style.scroll_padding > 0)
+            self.style.scroll_padding
+        else
+            0;
+        const content_width = content.width;
+        const total_width = finiteNonNegative(engine.measure(self.text, self.style.font_size, s).width);
+        const max_scroll = @max(0, @max(total_width, caret_offset + caret_width) + margin - content_width);
+        var scroll = if (std.math.isFinite(self.scroll_x)) @max(0, self.scroll_x) else 0;
+        if (caret_offset + caret_width > scroll + content_width - margin) {
+            scroll = caret_offset + caret_width - content_width + margin;
+        }
+        if (caret_offset < scroll + margin) {
+            scroll = caret_offset - margin;
+        }
+        scroll = @min(@max(scroll, 0), max_scroll);
+        if (!std.math.isFinite(scroll)) scroll = 0;
+        self.scroll_x = scroll;
+    }
+
+    /// Maps a logical x offset inside the content box to the nearest UTF-8
+    /// boundary in `text`, accounting for current horizontal scroll.
+    pub fn caretFromX(self: TextInput, engine: font.Engine, local_x: f32, scale: f32) usize {
+        if (self.text.len == 0 or !std.math.isFinite(local_x)) return 0;
+        if (!std.math.isFinite(self.style.font_size) or self.style.font_size <= 0) return 0;
+        const s = safeScale(scale);
+        const target = local_x + (if (std.math.isFinite(self.scroll_x)) self.scroll_x else 0);
+        var best: usize = 0;
+        var best_distance: f32 = std.math.inf(f32);
+        var index: usize = 0;
+        while (true) {
+            const width = finiteNonNegative(engine.measure(self.text[0..index], self.style.font_size, s).width);
+            const distance = @abs(width - target);
+            if (distance < best_distance) {
+                best_distance = distance;
+                best = index;
+            }
+            if (index >= self.text.len) break;
+            const next = nextUtf8Boundary(self.text, index);
+            if (next <= index) break;
+            index = next;
+        }
+        return best;
+    }
+};
+
+/// Explicit style for a fixed-row-height virtual scroll list. Only rows that
+/// intersect the visible viewport are measured, painted or drawn.
+pub const ScrollListStyle = struct {
+    fill: Color = Color.rgb(17, 27, 44),
+    border: Color = Color.rgb(35, 52, 78),
+    border_width: f32 = 1,
+    row_height: f32 = 28,
+    font_size: f32 = 14,
+    text: Color = Color.rgb(226, 232, 240),
+    selected_text: Color = Color.white,
+    selected_fill: Color = Color.rgb(37, 99, 235).withAlpha(170),
+    scrollbar: Color = Color.rgb(100, 140, 186),
+    scrollbar_track: Color = Color.rgb(30, 41, 59),
+    padding: Edges = .{ .top = 4, .right = 10, .bottom = 4, .left = 8 },
+    /// Minimum logical size used when layout asks for intrinsic size.
+    min_width: f32 = 160,
+    min_height: f32 = 80,
+    scrollbar_width: f32 = 5,
+};
+
+/// Visible row range computed for one viewport. `start` is inclusive and `end`
+/// is exclusive; both are clamped to `items.len` and `start <= end`.
+pub const RowRange = struct {
+    start: usize,
+    end: usize,
+};
+
+/// Retained headless virtual list. `items` is a borrowed slice of borrowed
+/// UTF-8 labels; neither the slice nor its bytes are copied or freed. Only
+/// visible rows are drawn or given geometry, so large lists cost O(visible).
+pub const ScrollList = struct {
+    items: []const []const u8 = &.{},
+    style: ScrollListStyle = .{},
+    enabled: bool = true,
+    focused: bool = false,
+    selected: ?usize = null,
+    scroll_y: f32 = 0,
+
+    pub fn init(items: []const []const u8, style: ScrollListStyle) ScrollList {
+        return .{ .items = items, .style = style };
+    }
+
+    pub fn setItems(self: *ScrollList, items: []const []const u8) void {
+        self.items = items;
+        if (self.selected) |selected| {
+            if (selected >= items.len) self.selected = null;
+        }
+        if (!std.math.isFinite(self.scroll_y) or self.scroll_y < 0) self.scroll_y = 0;
+    }
+
+    pub fn setSelected(self: *ScrollList, selected: ?usize) bool {
+        const next = if (selected) |index| if (index < self.items.len) selected else null else null;
+        if (self.selected == next) return false;
+        self.selected = next;
+        return true;
+    }
+
+    pub fn setEnabled(self: *ScrollList, enabled: bool) bool {
+        if (self.enabled == enabled) return false;
+        self.enabled = enabled;
+        if (!enabled) self.focused = false;
+        return true;
+    }
+
+    pub fn setFocused(self: *ScrollList, focused: bool) bool {
+        const next = focused and self.enabled;
+        if (self.focused == next) return false;
+        self.focused = next;
+        return true;
+    }
+
+    pub fn rowHeight(self: ScrollList) f32 {
+        if (!std.math.isFinite(self.style.row_height) or self.style.row_height <= 0) return 1;
+        return self.style.row_height;
+    }
+
+    pub fn contentRect(self: ScrollList, rect: Rect) Rect {
+        return rect.inset(sanitizedPadding(self.style.padding));
+    }
+
+    pub fn contentHeight(self: ScrollList) f32 {
+        const count: f32 = @floatFromInt(self.items.len);
+        const height = count * self.rowHeight();
+        return if (std.math.isFinite(height) and height > 0) height else 0;
+    }
+
+    pub fn maxScroll(self: ScrollList, rect: Rect) f32 {
+        const content = self.contentRect(rect);
+        if (!paint.isDrawableRect(content)) return 0;
+        return @max(0, self.contentHeight() - content.height);
+    }
+
+    pub fn clampScroll(self: *ScrollList, rect: Rect) void {
+        const limit = self.maxScroll(rect);
+        var value = if (std.math.isFinite(self.scroll_y)) self.scroll_y else 0;
+        if (value < 0) value = 0;
+        if (value > limit) value = limit;
+        self.scroll_y = value;
+    }
+
+    pub fn scrollBy(self: *ScrollList, delta: f32, rect: Rect) bool {
+        if (!std.math.isFinite(delta) or delta == 0) return false;
+        const before = self.scroll_y;
+        self.scroll_y += delta;
+        self.clampScroll(rect);
+        return self.scroll_y != before;
+    }
+
+    /// Ensures `index` is fully inside the viewport by adjusting scroll_y.
+    pub fn ensureRowVisible(self: *ScrollList, index: usize, rect: Rect) bool {
+        if (index >= self.items.len) return false;
+        const content = self.contentRect(rect);
+        if (!paint.isDrawableRect(content)) return false;
+        const before = self.scroll_y;
+        const row = self.rowHeight();
+        const top: f32 = @as(f32, @floatFromInt(index)) * row;
+        const bottom = top + row;
+        const view_top = if (std.math.isFinite(self.scroll_y)) self.scroll_y else 0;
+        const view_bottom = view_top + content.height;
+        if (top < view_top) {
+            self.scroll_y = top;
+        } else if (bottom > view_bottom) {
+            self.scroll_y = bottom - content.height;
+        }
+        self.clampScroll(rect);
+        return self.scroll_y != before;
+    }
+
+    pub fn ensureSelectedVisible(self: *ScrollList, rect: Rect) bool {
+        const selected = self.selected orelse return false;
+        return self.ensureRowVisible(selected, rect);
+    }
+
+    pub fn visibleRange(self: ScrollList, rect: Rect) RowRange {
+        const content = self.contentRect(rect);
+        if (self.items.len == 0 or !paint.isDrawableRect(content)) return .{ .start = 0, .end = 0 };
+        const row = self.rowHeight();
+        const scroll = if (std.math.isFinite(self.scroll_y) and self.scroll_y > 0) self.scroll_y else 0;
+        const first = scroll / row;
+        if (!std.math.isFinite(first) or first >= @as(f32, @floatFromInt(self.items.len))) {
+            return .{ .start = self.items.len, .end = self.items.len };
+        }
+        const start_float = @max(0, @floor(first));
+        const end_float = @ceil((scroll + content.height) / row);
+        const start: usize = @intFromFloat(@min(start_float, @as(f32, @floatFromInt(self.items.len))));
+        const end: usize = @intFromFloat(@min(end_float, @as(f32, @floatFromInt(self.items.len))));
+        return .{ .start = start, .end = @max(start, end) };
+    }
+
+    pub fn rowAtPoint(self: ScrollList, rect: Rect, point: Point) ?usize {
+        const content = self.contentRect(rect);
+        if (!paint.isDrawableRect(content)) return null;
+        const clipped = content.intersection(rect) orelse return null;
+        if (!clipped.contains(point)) return null;
+        const local_y = point.y - content.y + (if (std.math.isFinite(self.scroll_y) and self.scroll_y > 0) self.scroll_y else 0);
+        if (local_y < 0) return null;
+        const index_float = @floor(local_y / self.rowHeight());
+        if (!std.math.isFinite(index_float) or index_float < 0) return null;
+        const limit: f32 = @floatFromInt(self.items.len);
+        if (index_float >= limit) return null;
+        const index: usize = @intFromFloat(index_float);
+        if (index >= self.items.len) return null;
+        return index;
+    }
+
+    pub fn semantics(self: ScrollList) Semantics {
+        const name = if (self.selected) |selected|
+            if (selected < self.items.len) self.items[selected] else ""
+        else
+            "";
+        return .{
+            .role = .list,
+            .name = name,
+            .enabled = self.enabled,
+            .focused = self.focused and self.enabled,
+        };
+    }
+
+    pub fn measure(self: ScrollList, engine: font.Engine, scale: f32) Size {
+        _ = engine;
+        _ = scale;
+        const width = if (std.math.isFinite(self.style.min_width) and self.style.min_width > 0) self.style.min_width else 0;
+        const height = if (std.math.isFinite(self.style.min_height) and self.style.min_height > 0) self.style.min_height else 0;
+        return .{ .width = width, .height = height };
+    }
+
+    pub fn emitBackground(
+        self: ScrollList,
+        commands: *paint.CommandList,
+        rect: Rect,
+        clip: Rect,
+        scale: f32,
+    ) paint.CommandList.AppendError!void {
+        if (visibleRect(rect, clip) == null) return;
+        const style = self.style;
+        const fill_visible = style.fill.a != 0;
+        const border_visible = style.border.a != 0 and std.math.isFinite(style.border_width) and style.border_width > 0;
+        if (!fill_visible and !border_visible) return;
+        const s = safeScale(scale);
+        const physical = physicalRect(rect, s);
+        try commands.pushClip(physicalRect(clip, s));
+        errdefer commands.popClip() catch {};
+        if (fill_visible) try commands.fillRect(physical, style.fill);
+        if (border_visible) {
+            try commands.strokeRect(physical, style.border, physicalBorderWidth(style.border_width, s));
+        }
+        // Scrollbar track/thumb only when content overflows the viewport.
+        const limit = self.maxScroll(rect);
+        if (limit > 0 and style.scrollbar.a != 0) {
+            const content = self.contentRect(rect);
+            const track_width = @max(style.scrollbar_width, 1.0 / s);
+            const track = Rect{
+                .x = rect.x + rect.width - track_width - 2,
+                .y = content.y,
+                .width = track_width,
+                .height = @max(0, content.height),
+            };
+            if (paint.isDrawableRect(track)) {
+                try commands.fillRect(physicalRect(track, s), style.scrollbar_track);
+                const total = self.contentHeight();
+                if (total > 0) {
+                    const thumb_height = @max(track_width, content.height * content.height / total);
+                    const max_offset = @max(0, content.height - thumb_height);
+                    const ratio = @min(@max(self.scroll_y / limit, 0), 1);
+                    const thumb = Rect{
+                        .x = track.x,
+                        .y = track.y + max_offset * ratio,
+                        .width = track.width,
+                        .height = @min(thumb_height, track.height),
+                    };
+                    if (paint.isDrawableRect(thumb)) {
+                        try commands.fillRect(physicalRect(thumb, s), style.scrollbar);
+                    }
+                }
+            }
+        }
+        try commands.popClip();
+    }
+
+    pub fn emitDecorations(
+        self: ScrollList,
+        engine: font.Engine,
+        commands: *paint.CommandList,
+        rect: Rect,
+        clip: Rect,
+        scale: f32,
+    ) paint.CommandList.AppendError!void {
+        _ = engine;
+        const visible = visibleRect(rect, clip) orelse return;
+        const content = self.contentRect(rect);
+        const visible_content = content.intersection(visible) orelse return;
+        if (!paint.isDrawableRect(visible_content)) return;
+        const selected = self.selected orelse return;
+        if (selected >= self.items.len) return;
+        if (!self.enabled or self.style.selected_fill.a == 0) return;
+        const s = safeScale(scale);
+        const row = self.rowHeight();
+        const row_y = content.y - self.scroll_y + @as(f32, @floatFromInt(selected)) * row;
+        const selection_rect = Rect{
+            .x = content.x,
+            .y = row_y,
+            .width = content.width,
+            .height = row,
+        };
+        if (visibleRect(selection_rect, visible_content) == null) return;
+        try commands.pushClip(physicalRect(visible_content, s));
+        errdefer commands.popClip() catch {};
+        try commands.fillRect(physicalRect(selection_rect, s), self.style.selected_fill);
+        try commands.popClip();
+    }
+
+    pub fn drawText(
+        self: ScrollList,
+        engine: font.Engine,
+        surface: font.Surface,
+        rect: Rect,
+        clip: Rect,
+        scale: f32,
+    ) void {
+        const visible = visibleRect(rect, clip) orelse return;
+        const content = self.contentRect(rect);
+        const visible_content = content.intersection(visible) orelse return;
+        if (!paint.isDrawableRect(visible_content)) return;
+        if (!std.math.isFinite(self.style.font_size) or self.style.font_size <= 0) return;
+        const s = safeScale(scale);
+        const line = engine.lineMetrics(self.style.font_size, s);
+        const line_height = finiteNonNegative(line.line_height);
+        if (line_height <= 0) return;
+        const range = self.visibleRange(rect);
+        if (range.start >= range.end) return;
+        const row = self.rowHeight();
+        const scroll = if (std.math.isFinite(self.scroll_y) and self.scroll_y > 0) self.scroll_y else 0;
+        for (range.start..range.end) |index| {
+            if (index >= self.items.len) break;
+            const text_value = self.items[index];
+            if (text_value.len == 0) continue;
+            const selected = if (self.selected) |sel| sel == index else false;
+            const color = if (!self.enabled)
+                self.style.text.withAlpha(120)
+            else if (selected)
+                self.style.selected_text
+            else
+                self.style.text;
+            if (color.a == 0) continue;
+            const row_y = content.y - scroll + @as(f32, @floatFromInt(index)) * row;
+            const y = row_y + (@max(row, line_height) - line_height) / 2;
+            engine.draw(surface, text_value, content.x, y, .{
+                .size = self.style.font_size,
+                .scale = s,
+                .color = color,
+                .clip = visible_content,
+            });
+        }
+    }
+};
+
 /// Tagged union of built-in controls. `.none` is a layout-only node. All
 /// payloads are plain values with borrowed text slices.
 pub const Widget = union(enum) {
@@ -487,6 +1274,8 @@ pub const Widget = union(enum) {
     panel: Panel,
     label: Label,
     button: Button,
+    text_input: TextInput,
+    scroll_list: ScrollList,
 
     /// Semantic description derived from retained control state.
     pub fn semantics(self: Widget) Semantics {
@@ -495,17 +1284,21 @@ pub const Widget = union(enum) {
             .panel => |panel| panel.semantics(),
             .label => |label| label.semantics(),
             .button => |button| button.semantics(),
+            .text_input => |text_input| text_input.semantics(),
+            .scroll_list => |list| list.semantics(),
         };
     }
 
-    /// Intrinsic content size for label/button widgets. `.none` and `.panel`
-    /// have no intrinsic size and report zero; callers supply explicit content
-    /// sizes for those nodes when needed.
+    /// Intrinsic content size for label/button/text-input/scroll-list widgets.
+    /// `.none` and `.panel` have no intrinsic size and report zero; callers
+    /// supply explicit content sizes for those nodes when needed.
     pub fn measure(self: Widget, engine: font.Engine, scale: f32) Size {
         return switch (self) {
             .none, .panel => .{},
             .label => |label| label.measure(engine, scale),
             .button => |button| button.measure(engine, scale),
+            .text_input => |text_input| text_input.measure(engine, scale),
+            .scroll_list => |list| list.measure(engine, scale),
         };
     }
 
@@ -522,10 +1315,29 @@ pub const Widget = union(enum) {
             .panel => |panel| panel.emitBackground(commands, rect, clip, scale),
             .label => |label| label.emitBackground(commands, rect, clip, scale),
             .button => |button| button.emitBackground(commands, rect, clip, scale),
+            .text_input => |text_input| text_input.emitBackground(commands, rect, clip, scale),
+            .scroll_list => |list| list.emitBackground(commands, rect, clip, scale),
         };
     }
 
-    /// Draws text for label/button widgets in logical coordinates.
+    /// Emits widget decorations that need font metrics (currently text-input
+    /// selection, composition underline and caret). No-op for other widgets.
+    pub fn emitDecorations(
+        self: Widget,
+        engine: font.Engine,
+        commands: *paint.CommandList,
+        rect: Rect,
+        clip: Rect,
+        scale: f32,
+    ) paint.CommandList.AppendError!void {
+        return switch (self) {
+            .text_input => |text_input| text_input.emitDecorations(engine, commands, rect, clip, scale),
+            .scroll_list => |list| list.emitDecorations(engine, commands, rect, clip, scale),
+            else => {},
+        };
+    }
+
+    /// Draws text for label/button/text-input widgets in logical coordinates.
     pub fn drawText(
         self: Widget,
         engine: font.Engine,
@@ -538,11 +1350,14 @@ pub const Widget = union(enum) {
             .none, .panel => {},
             .label => |label| label.drawText(engine, surface, rect, clip, scale),
             .button => |button| button.drawText(engine, surface, rect, clip, scale),
+            .text_input => |text_input| text_input.drawText(engine, surface, rect, clip, scale),
+            .scroll_list => |list| list.drawText(engine, surface, rect, clip, scale),
         }
     }
 
-    /// Updates borrowed text on labels/buttons. Returns true when the widget
-    /// carries text; `.none` and `.panel` are unchanged.
+    /// Updates borrowed text on labels/buttons or the borrowed slice on a text
+    /// input (App replaces it with its owned buffer slice). Returns true when
+    /// the widget carries text; `.none` and `.panel` are unchanged.
     pub fn setText(self: *Widget, new_text: []const u8) bool {
         return switch (self.*) {
             .label => |*label| {
@@ -553,14 +1368,21 @@ pub const Widget = union(enum) {
                 button.setLabel(new_text);
                 return true;
             },
-            .none, .panel => false,
+            .text_input => |*text_input| {
+                text_input.setText(new_text);
+                return true;
+            },
+            .none, .panel, .scroll_list => false,
         };
     }
 
-    /// Updates enabled state on a button. Returns true when the state changed.
+    /// Updates enabled state on a button or text input. Returns true when the
+    /// state changed.
     pub fn setEnabled(self: *Widget, enabled: bool) bool {
         return switch (self.*) {
             .button => |*button| button.setEnabled(enabled),
+            .text_input => |*text_input| text_input.setEnabled(enabled),
+            .scroll_list => |*list| list.setEnabled(enabled),
             else => false,
         };
     }
@@ -569,7 +1391,8 @@ pub const Widget = union(enum) {
         return switch (self.*) {
             .label => |label| label.text,
             .button => |button| button.label,
-            .none, .panel => "",
+            .text_input => |text_input| text_input.text,
+            .none, .panel, .scroll_list => "",
         };
     }
 
@@ -583,6 +1406,34 @@ pub const Widget = union(enum) {
     pub fn asButtonConst(self: *const Widget) ?*const Button {
         return switch (self.*) {
             .button => |*button| button,
+            else => null,
+        };
+    }
+
+    pub fn asTextInput(self: *Widget) ?*TextInput {
+        return switch (self.*) {
+            .text_input => |*text_input| text_input,
+            else => null,
+        };
+    }
+
+    pub fn asTextInputConst(self: *const Widget) ?*const TextInput {
+        return switch (self.*) {
+            .text_input => |*text_input| text_input,
+            else => null,
+        };
+    }
+
+    pub fn asScrollList(self: *Widget) ?*ScrollList {
+        return switch (self.*) {
+            .scroll_list => |*list| list,
+            else => null,
+        };
+    }
+
+    pub fn asScrollListConst(self: *const Widget) ?*const ScrollList {
+        return switch (self.*) {
+            .scroll_list => |*list| list,
             else => null,
         };
     }
@@ -844,4 +1695,182 @@ test "widget delegates, copies borrowed text and exposes button state" {
     const none_widget: Widget = .none;
     try testing.expect(none_widget.semantics().role == .generic);
     try testing.expectEqual(@as(f32, 0), none_widget.measure(bitmap.engine(), 1).width);
+}
+
+test "text input boundaries, selection, caret mapping and semantics" {
+    try testing.expectEqual(@as(usize, 0), previousUtf8Boundary("a中b", 0));
+    try testing.expectEqual(@as(usize, 0), previousUtf8Boundary("a中b", 1));
+    try testing.expectEqual(@as(usize, 1), previousUtf8Boundary("a中b", 4));
+    try testing.expectEqual(@as(usize, 4), previousUtf8Boundary("a中b", 5));
+    try testing.expectEqual(@as(usize, 1), nextUtf8Boundary("a中b", 0));
+    try testing.expectEqual(@as(usize, 4), nextUtf8Boundary("a中b", 1));
+    try testing.expectEqual(@as(usize, 5), nextUtf8Boundary("a中b", 4));
+    try testing.expectEqual(@as(usize, 5), nextUtf8Boundary("a中b", 5));
+
+    var input = TextInput.init("hello", "Type here", .{});
+    try testing.expectEqual(@as(usize, 5), input.cursor);
+    try testing.expect(!input.hasSelection());
+    input.selection_anchor = 1;
+    input.cursor = 4;
+    const sel = input.selection();
+    try testing.expectEqual(@as(usize, 1), sel.start);
+    try testing.expectEqual(@as(usize, 4), sel.end);
+    try testing.expect(!sel.isEmpty());
+    try testing.expect(input.setFocused(true));
+    try testing.expect(input.semantics().focused);
+    try testing.expect(input.semantics().role == .text_input);
+    try testing.expectEqualStrings("hello", input.semantics().name);
+    try testing.expect(input.setFocused(false));
+    try testing.expect(input.selection_anchor == null);
+
+    var bitmap = font.BitmapEngine.init();
+    const engine = bitmap.engine();
+    const measured = input.measure(engine, 1);
+    try testing.expect(measured.height >= input.style.height);
+    try testing.expect(measured.width >= input.style.min_width);
+    const rect = Rect{ .x = 0, .y = 0, .width = 200, .height = 40 };
+    const content = input.contentRect(rect);
+    try testing.expect(content.x > rect.x and content.width < rect.width);
+    try testing.expectEqual(@as(usize, 0), input.caretFromX(engine, -100, 1));
+    try testing.expectEqual(@as(usize, 5), input.caretFromX(engine, 1000, 1));
+
+    _ = input.setFocused(true);
+    input.selection_anchor = 1;
+    input.cursor = 4;
+    var command_storage: [32]paint.Command = undefined;
+    var commands = paint.CommandList.initFixed(command_storage[0..]);
+    try commands.clear(Color.black);
+    try input.emitBackground(&commands, rect, rect, 1);
+    try input.emitDecorations(engine, &commands, rect, rect, 1);
+    var saw_selection = false;
+    var saw_caret = false;
+    for (commands.slice()) |command| {
+        switch (command) {
+            .fill_rect => |fill| {
+                if (fill.color.eql(input.style.selection_fill)) saw_selection = true;
+                if (fill.color.eql(input.style.caret)) saw_caret = true;
+            },
+            else => {},
+        }
+    }
+    try testing.expect(saw_selection);
+    try testing.expect(saw_caret);
+
+    // Narrow content scrolls so the caret remains visible.
+    input.scroll_x = 0;
+    input.selection_anchor = null;
+    input.cursor = 5;
+    const narrow = Rect{ .x = 0, .y = 0, .width = 30, .height = 40 };
+    input.ensureCaretVisible(engine, narrow, 1);
+    try testing.expect(input.scroll_x > 0);
+
+    _ = input.setEnabled(false);
+    try testing.expect(!input.focused);
+    try testing.expect(input.composition.len == 0);
+    var widget: Widget = .{ .text_input = input };
+    try testing.expect(widget.asTextInput() != null);
+    try testing.expect(widget.semantics().role == .text_input);
+    try testing.expect(widget.setText("x"));
+    try testing.expectEqualStrings("x", widget.text());
+    try testing.expect(!widget.setEnabled(false));
+}
+
+test "text input draws composition preview and placeholder clipped to content" {
+    var bitmap = font.BitmapEngine.init();
+    const engine = bitmap.engine();
+    var pixels: [120 * 40 * 4]u8 = @splat(0);
+    const surface = try software.Surface.init(pixels[0..], 120, 40, 120 * 4);
+    const rect = Rect{ .x = 0, .y = 0, .width = 120, .height = 40 };
+    var input = TextInput.init("", "Placeholder", .{ .font_size = 18, .text = Color.white, .placeholder = Color.rgb(20, 20, 20) });
+    input.drawText(engine, surface, rect, rect, 1);
+    var painted = false;
+    for (pixels) |byte| {
+        if (byte != 0) painted = true;
+    }
+    try testing.expect(painted);
+
+    @memset(&pixels, 0);
+    const preview_surface = try software.Surface.init(pixels[0..], 120, 40, 120 * 4);
+    input.setText("ab");
+    input.cursor = 1;
+    input.composition = "中";
+    _ = input.setFocused(true);
+    input.drawText(engine, preview_surface, rect, rect, 1);
+    var command_storage: [16]paint.Command = undefined;
+    var commands = paint.CommandList.initFixed(command_storage[0..]);
+    try commands.clear(Color.black);
+    try input.emitDecorations(engine, &commands, rect, rect, 1);
+    var saw_underline = false;
+    for (commands.slice()) |command| {
+        switch (command) {
+            .fill_rect => |fill| {
+                if (fill.color.eql(input.style.composition_underline)) saw_underline = true;
+            },
+            else => {},
+        }
+    }
+    try testing.expect(saw_underline);
+}
+
+test "scroll list virtualizes visible rows, clamps scroll and reports semantics" {
+    const items = [_][]const u8{
+        "row 0", "row 1", "row 2", "row 3", "row 4",
+        "row 5", "row 6", "row 7", "row 8", "row 9",
+    };
+    var list = ScrollList.init(items[0..], .{
+        .row_height = 20,
+        .padding = Edges.all(2),
+        .min_width = 100,
+        .min_height = 40,
+    });
+    const rect = Rect{ .x = 0, .y = 0, .width = 120, .height = 44 };
+    try testing.expectEqual(@as(f32, 200), list.contentHeight());
+    try testing.expectEqual(@as(f32, 160), list.maxScroll(rect));
+    const initial_range = list.visibleRange(rect);
+    try testing.expectEqual(@as(usize, 0), initial_range.start);
+    try testing.expectEqual(@as(usize, 2), initial_range.end);
+    try testing.expect(list.scrollBy(100, rect));
+    try testing.expectEqual(@as(f32, 100), list.scroll_y);
+    const scrolled_range = list.visibleRange(rect);
+    try testing.expectEqual(@as(usize, 5), scrolled_range.start);
+    try testing.expectEqual(@as(usize, 7), scrolled_range.end);
+    try testing.expect(list.scrollBy(1000, rect));
+    try testing.expectEqual(@as(f32, 160), list.scroll_y);
+    const end_range = list.visibleRange(rect);
+    try testing.expectEqual(@as(usize, 8), end_range.start);
+    try testing.expectEqual(@as(usize, 10), end_range.end);
+
+    const content = list.contentRect(rect);
+    try testing.expect(list.rowAtPoint(rect, .{ .x = content.x + 1, .y = content.y + 1 }) == 8);
+    try testing.expect(list.rowAtPoint(rect, .{ .x = rect.width + 10, .y = content.y + 1 }) == null);
+    try testing.expect(list.setSelected(1));
+    try testing.expect(list.ensureSelectedVisible(rect));
+    try testing.expect(list.scroll_y <= 20);
+    try testing.expect(list.semantics().role == .list);
+    try testing.expectEqualStrings("row 1", list.semantics().name);
+    try testing.expect(list.setFocused(true));
+    try testing.expect(list.semantics().focused);
+    try testing.expect(list.setEnabled(false));
+    try testing.expect(!list.focused);
+
+    var bitmap = font.BitmapEngine.init();
+    const engine = bitmap.engine();
+    var command_storage: [32]paint.Command = undefined;
+    var commands = paint.CommandList.initFixed(command_storage[0..]);
+    try commands.clear(Color.black);
+    list.scroll_y = 0;
+    try list.emitBackground(&commands, rect, rect, 1);
+    try list.emitDecorations(engine, &commands, rect, rect, 1);
+    var saw_list = false;
+    for (commands.slice()) |command| {
+        switch (command) {
+            .fill_rect => |fill| {
+                if (fill.color.eql(list.style.scrollbar) or fill.color.eql(list.style.scrollbar_track)) {
+                    saw_list = true;
+                }
+            },
+            else => {},
+        }
+    }
+    try testing.expect(saw_list);
 }
