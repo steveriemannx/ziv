@@ -14,4 +14,5 @@ test {
     _ = @import("src/platform/macos.zig");
     _ = @import("src/platform/coretext.zig");
     _ = @import("src/showcase.zig");
+    _ = @import("src/examples/macos_window.zig");
 }

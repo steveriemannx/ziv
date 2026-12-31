@@ -50,6 +50,37 @@ long-lived node on removal.
   fallible storage before publishing links or callbacks. On failure leave a
   valid prior state or document exactly what was committed and how to retry.
 
+## Headless app integration and font engines
+
+`app.App` stores its fixed-capacity scene, layout, record, hit-target, semantic,
+command and clip storage inline and allocates nothing. Initialize it in place
+and keep it at that address while any `core.NodeId`, borrowed input validator
+or callback context refers to it; `deinit` is idempotent at the same address.
+Scene slots and record slots are reusable after `destroy`, but layout slots are
+not recycled, so the total number of layout nodes ever created (including the
+root) is bounded by `max_nodes`. `create` reports `error.SceneFull`,
+`error.LayoutFull` or `error.OutOfMemory` without publishing partial records;
+failed layout or scene creation unwinds through `errdefer`.
+
+Text slices passed to controls and `App.create`/`setText` are borrowed until
+overwritten, destroyed or deinitialized; callers must keep their bytes alive and
+must not rely on copies. `font.Engine` is a borrowed vtable value whose context
+must outlive every measure/draw call; `text` slices and target surfaces are
+borrowed for one call only and the engine must not be re-entered or have the
+surface mutated through another path during a draw. `BitmapEngine` retains no
+state. `platform/coretext.Engine` owns one native handle and a reusable
+coverage-mask buffer grown with `realloc` and freed by `deinit`; it is
+main-thread only, not reentrant, and must outlive every `font.Engine` borrowed
+from it. The example initializes it before `app.App` and deinitializes the app
+before the CoreText engine.
+
+Callbacks invoked by `App.activate`/pointer/key dispatch run synchronously after
+state updates and invalidation. They may call non-reentrant mutations such as
+`setText`, `setVisible` or `destroy` on the same app, but must not re-enter
+`render`, `deinit`, pointer or key handlers. Semantic slices and names are
+borrowed until the next `refreshSemantics`, `destroy`, text overwrite or
+`deinit`.
+
 ## Native macOS adapter and window
 
 The macOS shim owns the native window and its backing pixel storage. All native
@@ -58,7 +89,9 @@ address the native window retains as callback context; it must outlive the
 window and every callback. Callback code may call `stop`, `frame`, `present`
 and `setTitle` on the owning window, but must not call `create`, `run` or
 `destroy` reentrantly or move the window value. Destroy the window before the
-adapter context it borrows stops existing.
+adapter context it borrows stops existing. The example's runtime host copies
+native text/composition bytes into fixed event slots before queuing them so the
+runtime-retained batch does not borrow callback-lifetime storage.
 
 `ziv_mac_window_frame` returns a writable RGBA8888 buffer owned by the shim:
 the caller borrows it for the duration of a frame write and must not retain the

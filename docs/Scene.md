@@ -67,9 +67,12 @@ requests by kind.
 | Accessible label only | Update semantics without requiring paint |
 | Subtree removal | Repair focus and capture, layout, old pixels and semantic membership |
 
-Today visibility and structural edits request paint only. Before adding layout,
-specify separately whether hidden nodes reserve space, receive input or appear
-in the semantic tree. Do not infer those policies from a paint flag.
+Visibility changes request paint only; `app.App` additionally requests paint
+and semantics for hidden or shown controls and prunes focus, capture and hit
+targets. Structural edits request paint, layout and semantics from the affected
+ancestors. Before changing hidden-node layout policy, specify separately whether
+hidden nodes reserve space, receive input or appear in the semantic tree. Do not
+infer those policies from a paint flag.
 
 Tests cover fixed exhaustion, growable relocation, allocation failure, slot
 reuse, generation exhaustion, cross-scene misuse, failed reparenting and

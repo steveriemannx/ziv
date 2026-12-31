@@ -21,7 +21,7 @@ environment can execute Zig-generated native code or WebAssembly.
 
 ## Initial host support
 
-### macOS (initial; launch verified, interactive acceptance pending)
+### macOS (initial; runtime-loop window launch verified, interactive acceptance pending)
 
 | Item | Recorded value |
 | --- | --- |
@@ -33,55 +33,72 @@ environment can execute Zig-generated native code or WebAssembly.
 | Build and launch | `zig build run-macos` |
 | Adapter tests | `zig build test-macos` |
 | Installed artifact | `zig-out/bin/ziv-macos` (also produced by `zig build`) |
-| Entry points | `src/examples/macos_window.zig`, `macos_root.zig`, `src/platform/macos.zig`, `src/platform/macos/window.m` |
+| Entry points | `src/examples/macos_window.zig`, `macos_root.zig`, `src/platform/macos.zig`, `src/platform/macos/window.m`, `src/platform/coretext.zig`, `src/platform/macos/coretext.m` |
 
-The example is compiled with Objective-C ARC and links `Cocoa` and
-`CoreGraphics`. The selected build target must be macOS; other targets keep the
-headless build and omit the example, with `run-macos` and `test-macos` reporting
-unavailable.
+The example is compiled with Objective-C ARC and links `Cocoa`, `CoreGraphics`,
+`CoreText` and `Foundation`. The selected build target must be macOS; other
+targets keep the headless build and omit the example, with `run-macos` and
+`test-macos` reporting unavailable.
 
-Capabilities implemented in the initial adapter and shim:
+Capabilities implemented in the initial adapter and example:
 
 - Native AppKit window creation, title, show/close lifecycle and event loop.
 - Resize and backing-scale tracked from native callbacks, with a software RGBA
   frame buffer owned by the shim and presented into the window.
 - Pointer, scroll and keyboard event delivery to the Zig adapter, plus text and
   composition event kinds in the shim interface.
-- Headless software rendering and bitmap pixel-font text in the showcase.
+- Host-driven `runtime.Runtime` loop integration in the example: native events
+  are copied into fixed host slots, `poll_events` drains them, phase hooks
+  deliver input and run layout/semantics/paint, and `Host.present` presents the
+  frame. Runtime deadlines/timers and asynchronous presentation are not used.
+- Retained `app.App` control tree with panel/label/button controls, focus and
+  pointer interaction, dynamic label text, semantics cache and fixed storage.
+- `platform/coretext` system-font `font.Engine` with CoreText cascade fallback
+  for CJK and other scripts, logical metrics, grayscale coverage rasterization
+  and a reusable native mask buffer; single-line text only.
+- Headless software rendering in the window example; `src/showcase.zig` remains
+  a separate headless lower-level demo using the bitmap font.
 
 Explicit limitations:
 
-- No full IME or composition guarantee yet; text input remains limited to the
-  forwarded event kinds.
-- No accessibility tree or actions.
+- `app.App` is fixed capacity (64 scene/record slots, 272 commands, 16 clips)
+  and layout slots are not recycled; rendering is full-frame with no damage
+  tracking or partial redraw.
+- No full IME or composition text editing/UI yet; forwarded composition events
+  are delivered to `app.App` but there is no editable text control or candidate
+  UI, and text selection/caret are not implemented.
+- No native accessibility tree, accessibility actions or bridge; `App` only
+  caches semantic entries.
 - No GPU rendering backend; presentation uses software RGBA frames.
-- No `runtime.Runtime` loop integration in the example; AppKit callbacks drive
-  the showcase directly.
+- CoreText is main-thread only, non-reentrant, and single-line; optical sizing
+  can shift logical widths slightly across device scales.
 - Other desktop, mobile, simulator, web, terminal and embedded targets remain
   planned.
 
 Verification recorded on the host above (2026-12-31):
 
-- `zig build test`: 97/97 passed; `zig build test -Dreactive=true`: 97/97 passed.
-- `zig build test-macos`: 95/95 passed, including adapter conversion, showcase
-  and bitmap-font tests.
+- `zig build test`: 120/120 passed; `zig build test -Dreactive=true`: 120/120
+  passed.
+- `zig build test-macos`: 130/130 passed, including adapter conversion,
+  CoreText, showcase, bitmap-font and example key/pointer/metric helper tests.
 - `zig build` produced `zig-out/bin/ziv-macos` (Mach-O 64-bit arm64). Launching
   it directly opened a visible layer-0 on-screen window reported by
-  `CGWindowListCopyWindowInfo` as 720x512 points including the title bar.
-  After 19 seconds the process remained sleeping at 0.0% CPU. A scale-2
-  software frame (1440x960 RGBA) was inspected offscreen and showed the
-  expected showcase content.
-- The AppKit shim was also exercised in an isolated native harness for window
-  creation, RGBA orientation, pointer/key/scroll/composition events, resize,
-  backing-scale tracking, stop and close teardown.
+  `CGWindowListCopyWindowInfo` as 720x512 points including the title bar. The
+  process ran for 20 seconds at 0.0% CPU with empty stderr, then exited when
+  sent `SIGTERM`.
+- Previously recorded on the same host: the AppKit shim was exercised in an
+  isolated native harness for window creation, RGBA orientation,
+  pointer/key/scroll/composition events, resize, backing-scale tracking, stop
+  and close teardown.
 
 Not yet accepted as full native-host evidence: end-to-end pointer/keyboard
 interaction, live resize/scale changes, multilingual IME and graceful shutdown
 through the example were not automated on this host because screen-capture and
-accessibility automation permissions were unavailable. Presentation was
-verified through the on-screen window record and the software framebuffer, not
-a captured screenshot. Those checks remain required before claiming complete
-native host support.
+accessibility automation permissions were unavailable. This run verified the
+on-screen window record, idle process state and clean `SIGTERM` stop, not a
+captured screenshot or rendered-frame inspection of the new `App`/CoreText
+content. Those checks remain required before claiming complete native host
+support.
 
 ## Integration by capability
 
