@@ -33,8 +33,14 @@ pub fn build(b: *std.Build) void {
         .file = b.path("src/platform/macos/window.m"),
         .flags = &.{"-fobjc-arc"},
     });
+    macos_example.addCSourceFile(.{
+        .file = b.path("src/platform/macos/coretext.m"),
+        .flags = &.{"-fobjc-arc"},
+    });
     macos_example.linkFramework("Cocoa", .{});
     macos_example.linkFramework("CoreGraphics", .{});
+    macos_example.linkFramework("CoreText", .{});
+    macos_example.linkFramework("Foundation", .{});
 
     const macos_exe = b.addExecutable(.{
         .name = "ziv-macos",
@@ -58,8 +64,14 @@ pub fn build(b: *std.Build) void {
         .file = b.path("src/platform/macos/window.m"),
         .flags = &.{"-fobjc-arc"},
     });
+    macos_adapter.addCSourceFile(.{
+        .file = b.path("src/platform/macos/coretext.m"),
+        .flags = &.{"-fobjc-arc"},
+    });
     macos_adapter.linkFramework("Cocoa", .{});
     macos_adapter.linkFramework("CoreGraphics", .{});
+    macos_adapter.linkFramework("CoreText", .{});
+    macos_adapter.linkFramework("Foundation", .{});
     const macos_tests = b.addRunArtifact(b.addTest(.{ .root_module = macos_adapter }));
     b.step("test-macos", "Run macOS adapter tests").dependOn(&macos_tests.step);
 }

@@ -284,6 +284,42 @@ pub const Layout = struct {
         self.markDirty(parent);
     }
 
+    /// Unlinks `id` from its parent while preserving the node and its subtree.
+    ///
+    /// The former parent and its ancestors are marked dirty so the next
+    /// `layout` call closes the gap and reports changed geometry. The detached
+    /// node keeps its own parent/child links intact below it and its committed
+    /// geometry is left untouched until it is reattached or otherwise edited.
+    /// Detaching an already unparented node is a no-op. This never frees node
+    /// storage: fixed-capacity layout slots are not recycled.
+    pub fn detach(self: *Layout, id: NodeId) error{InvalidNode}!void {
+        if (!self.contains(id)) return error.InvalidNode;
+        const target = &self.nodes.items[id.index];
+        const parent = target.parent orelse return;
+        const parent_node = &self.nodes.items[parent.index];
+
+        var previous: ?NodeId = null;
+        var cursor = parent_node.first_child;
+        while (cursor) |child_id| : ({
+            previous = cursor;
+            cursor = self.nodes.items[child_id.index].next_sibling;
+        }) {
+            if (!child_id.eql(id)) continue;
+            if (previous) |prev_id| {
+                self.nodes.items[prev_id.index].next_sibling = target.next_sibling;
+            } else {
+                parent_node.first_child = target.next_sibling;
+            }
+            if (parent_node.last_child) |last_id| {
+                if (last_id.eql(id)) parent_node.last_child = previous;
+            }
+            target.parent = null;
+            target.next_sibling = null;
+            break;
+        }
+        self.markDirty(parent);
+    }
+
     /// Replace a node's style and invalidate the node and its ancestors.
     pub fn setStyle(self: *Layout, id: NodeId, style: Style) void {
         self.nodes.items[id.index].style = style;
@@ -1178,6 +1214,51 @@ test "fixed-capacity storage reports LayoutFull without allocating" {
 
     var empty_storage: [0]Node = .{};
     try testing.expectError(error.LayoutFull, Layout.initFixed(&empty_storage, .{}));
+}
+
+test "detach unlinks a subtree, preserves siblings and invalidates layout" {
+    var layout = try Layout.init(testing.allocator, .{ .direction = .row, .gap = 4 });
+    defer layout.deinit();
+    const root = layout.root();
+    const a = try layout.createNode(.{ .width = .{ .fixed = 10 }, .height = .{ .fixed = 10 } }, .{});
+    const b = try layout.createNode(.{ .width = .{ .fixed = 20 }, .height = .{ .fixed = 10 } }, .{});
+    const c = try layout.createNode(.{ .width = .{ .fixed = 30 }, .height = .{ .fixed = 10 } }, .{});
+    const leaf = try layout.createNode(.{ .width = .{ .fixed = 5 }, .height = .{ .fixed = 5 } }, .{});
+    try layout.appendChild(root, a);
+    try layout.appendChild(root, b);
+    try layout.appendChild(root, c);
+    try layout.appendChild(b, leaf);
+    _ = layout.layout(.{ .width = 200, .height = 100 });
+    try expectRectApprox(layout.rect(b), .{ .x = 14, .y = 0, .width = 20, .height = 10 });
+    try expectRectApprox(layout.rect(c), .{ .x = 38, .y = 0, .width = 30, .height = 10 });
+    try expectRectApprox(layout.rect(leaf), .{ .x = 14, .y = 0, .width = 5, .height = 5 });
+
+    try layout.detach(b);
+    try testing.expect(layout.node(b).parent == null);
+    try testing.expect(layout.node(b).next_sibling == null);
+    try testing.expect((layout.node(b).first_child.?.eql(leaf)));
+    try testing.expect((layout.node(root).first_child.?.eql(a)));
+    try testing.expect((layout.node(a).next_sibling.?.eql(c)));
+    try testing.expect((layout.node(root).last_child.?.eql(c)));
+    const result = layout.layout(.{ .width = 200, .height = 100 });
+    try testing.expect(result.changed);
+    try expectRectApprox(layout.rect(c), .{ .x = 14, .y = 0, .width = 30, .height = 10 });
+
+    // Detaching the first and last child repairs both ends of the chain.
+    try layout.detach(a);
+    try testing.expect(layout.node(root).first_child.?.eql(c));
+    try testing.expect(layout.node(root).last_child.?.eql(c));
+    try layout.detach(c);
+    try testing.expect(layout.node(root).first_child == null);
+    try testing.expect(layout.node(root).last_child == null);
+    try layout.detach(c);
+    try testing.expectError(error.InvalidNode, layout.detach(.{ .index = 99 }));
+
+    // A detached subtree can be appended again and participates in layout.
+    try layout.appendChild(root, b);
+    const reattached = layout.layout(.{ .width = 200, .height = 100 });
+    try testing.expect(reattached.changed);
+    try expectRectApprox(layout.rect(b), .{ .x = 0, .y = 0, .width = 20, .height = 10 });
 }
 
 test "appendChild validates nodes, duplicates and cycles" {
