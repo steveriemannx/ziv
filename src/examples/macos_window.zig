@@ -119,6 +119,7 @@ const WindowApp = struct {
     in_callback: bool = false,
 
     counter_node: core.NodeId = undefined,
+    progress_node: core.NodeId = undefined,
     counter: u32 = 0,
     count_buffer: [64]u8 = undefined,
 
@@ -332,6 +333,36 @@ const WindowApp = struct {
             .action = .{ .context = @ptrCast(self), .callback = &onReset },
         });
 
+        const toggle_row = try self.ui.create(root, .{
+            .style = .{
+                .direction = .row,
+                .gap = 12,
+                .width = .{ .percent = 100 },
+                .wrap = .wrap,
+                .justify = .space_between,
+                .align_items = .center,
+            },
+        });
+        _ = try self.ui.create(toggle_row, .{
+            .widget = .{ .checkbox = controls.Checkbox.init("Remember choice", .{
+                .font_size = 14,
+                .checked_fill = paint.Color.rgb(30, 91, 184),
+            }) },
+        });
+        _ = try self.ui.create(toggle_row, .{
+            .widget = .{ .@"switch" = controls.Switch.init("Enable accent", .{
+                .font_size = 14,
+                .track_on = paint.Color.rgb(30, 91, 184),
+            }) },
+        });
+        self.progress_node = try self.ui.create(toggle_row, .{
+            .widget = .{ .progress_bar = controls.ProgressBar.init(0, .{
+                .height = 10,
+                .fill = paint.Color.rgb(59, 130, 246),
+            }) },
+            .style = .{ .width = .{ .fixed = 140 } },
+        });
+
         _ = try self.ui.create(root, .{
             .widget = .{ .label = controls.Label.init(
                 "Tab focus · Space/Enter activate · Esc clear focus · pointer click",
@@ -345,6 +376,8 @@ const WindowApp = struct {
         self.counter = value;
         const text = std.fmt.bufPrint(&self.count_buffer, "Count: {d}", .{value}) catch return;
         self.ui.setText(self.counter_node, text) catch {};
+        const progress = @as(f32, @floatFromInt(@min(value, 10))) / 10;
+        _ = self.ui.setProgress(self.progress_node, progress) catch false;
     }
 
     fn scheduleFromUi(self: *WindowApp, rt: *runtime.Runtime) void {
@@ -886,6 +919,9 @@ test "example control tree fits the default viewport and exposes roles" {
     var saw_input = false;
     var saw_list = false;
     var saw_button = false;
+    var saw_checkbox = false;
+    var saw_switch = false;
+    var saw_progress = false;
     for (app.ui.semantics()) |entry| {
         try testing.expect(entry.rect.x >= 0 and entry.rect.y >= 0);
         try testing.expect(entry.rect.x + entry.rect.width <= @as(f32, @floatFromInt(default_width)) + 0.01);
@@ -894,10 +930,16 @@ test "example control tree fits the default viewport and exposes roles" {
             .text_input => saw_input = true,
             .list => saw_list = true,
             .button => saw_button = true,
+            .checkbox => saw_checkbox = true,
+            .@"switch" => saw_switch = true,
+            .progress_bar => saw_progress = true,
             else => {},
         }
     }
     try testing.expect(saw_input);
     try testing.expect(saw_list);
     try testing.expect(saw_button);
+    try testing.expect(saw_checkbox);
+    try testing.expect(saw_switch);
+    try testing.expect(saw_progress);
 }

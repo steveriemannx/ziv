@@ -1,5 +1,6 @@
 //! Headless retained controls: panel, label, button, single-line text input,
-//! virtual scroll list and a `Widget` union.
+//! virtual scroll list, checkbox, toggle switch, progress bar and a `Widget`
+//! union.
 //!
 //! This layer owns no scene, layout, input or platform resources and never
 //! allocates. Controls are plain values stored by the caller (for example in
@@ -45,7 +46,7 @@ pub const Edges = geometry.Edges;
 pub const Color = paint.Color;
 
 /// Semantic role exposed by a control.
-pub const SemanticsRole = enum { generic, panel, label, button, text_input, list };
+pub const SemanticsRole = enum { generic, panel, label, button, text_input, list, checkbox, @"switch", progress_bar };
 
 /// Accessibility/semantic description of one control.
 ///
@@ -56,6 +57,10 @@ pub const Semantics = struct {
     name: []const u8 = "",
     enabled: bool = true,
     focused: bool = false,
+    /// Toggle state for checkbox/switch semantics; null when not applicable.
+    checked: ?bool = null,
+    /// Normalized 0..1 value for progress-like semantics; null when N/A.
+    value: ?f32 = null,
 };
 
 /// Horizontal alignment of single-line label text inside its content box.
@@ -1267,6 +1272,522 @@ pub const ScrollList = struct {
     }
 };
 
+/// Explicit style for a checkbox.
+pub const CheckboxStyle = struct {
+    fill: Color = Color.rgb(10, 18, 31),
+    hover_fill: Color = Color.rgb(20, 34, 54),
+    checked_fill: Color = Color.rgb(30, 91, 184),
+    hover_checked_fill: Color = Color.rgb(42, 111, 214),
+    disabled_fill: Color = Color.rgb(28, 36, 50),
+    border: Color = Color.rgb(100, 116, 139),
+    hover_border: Color = Color.rgb(148, 163, 184),
+    focus_border: Color = Color.rgb(251, 191, 36),
+    disabled_border: Color = Color.rgb(70, 82, 100),
+    check: Color = Color.white,
+    text: Color = Color.rgb(226, 232, 240),
+    disabled_text: Color = Color.rgb(120, 128, 140),
+    border_width: f32 = 1,
+    focus_width: f32 = 2,
+    box_size: f32 = 18,
+    gap: f32 = 8,
+    font_size: f32 = 14,
+    padding: Edges = .{},
+};
+
+/// Retained checkbox state and painting. `label` is borrowed.
+pub const Checkbox = struct {
+    label: []const u8 = "",
+    style: CheckboxStyle = .{},
+    checked: bool = false,
+    enabled: bool = true,
+    hovered: bool = false,
+    pressed: bool = false,
+    focused: bool = false,
+
+    pub fn init(label: []const u8, style: CheckboxStyle) Checkbox {
+        return .{ .label = label, .style = style };
+    }
+
+    pub fn setLabel(self: *Checkbox, label: []const u8) void {
+        self.label = label;
+    }
+
+    pub fn setStyle(self: *Checkbox, style: CheckboxStyle) void {
+        self.style = style;
+    }
+
+    pub fn setChecked(self: *Checkbox, checked: bool) bool {
+        if (self.checked == checked) return false;
+        self.checked = checked;
+        return true;
+    }
+
+    pub fn toggle(self: *Checkbox) bool {
+        self.checked = !self.checked;
+        return self.checked;
+    }
+
+    pub fn setEnabled(self: *Checkbox, enabled: bool) bool {
+        if (self.enabled == enabled) return false;
+        self.enabled = enabled;
+        if (!enabled) {
+            self.hovered = false;
+            self.pressed = false;
+            self.focused = false;
+        }
+        return true;
+    }
+
+    pub fn setHovered(self: *Checkbox, hovered: bool) bool {
+        const next = hovered and self.enabled;
+        if (self.hovered == next) return false;
+        self.hovered = next;
+        return true;
+    }
+
+    pub fn setPressed(self: *Checkbox, pressed: bool) bool {
+        const next = pressed and self.enabled;
+        if (self.pressed == next) return false;
+        self.pressed = next;
+        return true;
+    }
+
+    pub fn setFocused(self: *Checkbox, focused: bool) bool {
+        const next = focused and self.enabled;
+        if (self.focused == next) return false;
+        self.focused = next;
+        return true;
+    }
+
+    pub fn semantics(self: Checkbox) Semantics {
+        return .{
+            .role = .checkbox,
+            .name = self.label,
+            .enabled = self.enabled,
+            .focused = self.focused and self.enabled,
+            .checked = self.checked,
+        };
+    }
+
+    pub fn measure(self: Checkbox, engine: font.Engine, scale: f32) Size {
+        const padding = sanitizedPadding(self.style.padding);
+        const metrics = engine.measure(self.label, self.style.font_size, safeScale(scale));
+        const box = if (std.math.isFinite(self.style.box_size) and self.style.box_size > 0) self.style.box_size else 16;
+        const gap = if (std.math.isFinite(self.style.gap) and self.style.gap > 0) self.style.gap else 0;
+        const label_width = if (self.label.len > 0) finiteNonNegative(metrics.width) else 0;
+        const height = @max(box, if (self.label.len > 0) finiteNonNegative(metrics.line_height) else 0);
+        return .{
+            .width = box + (if (self.label.len > 0) gap + label_width else 0) + padding.horizontal(),
+            .height = height + padding.vertical(),
+        };
+    }
+
+    fn boxRect(self: Checkbox, rect: Rect) Rect {
+        const padding = sanitizedPadding(self.style.padding);
+        const box = if (std.math.isFinite(self.style.box_size) and self.style.box_size > 0) self.style.box_size else 16;
+        const content = rect.inset(padding);
+        return .{
+            .x = content.x,
+            .y = content.y + (content.height - box) / 2,
+            .width = box,
+            .height = box,
+        };
+    }
+
+    pub fn emitBackground(
+        self: Checkbox,
+        commands: *paint.CommandList,
+        rect: Rect,
+        clip: Rect,
+        scale: f32,
+    ) paint.CommandList.AppendError!void {
+        if (visibleRect(rect, clip) == null) return;
+        const style = self.style;
+        const box = self.boxRect(rect);
+        if (!paint.isDrawableRect(box)) return;
+        const fill = if (!self.enabled)
+            style.disabled_fill
+        else if (self.checked)
+            if (self.hovered) style.hover_checked_fill else style.checked_fill
+        else if (self.hovered)
+            style.hover_fill
+        else
+            style.fill;
+        const border = if (!self.enabled)
+            style.disabled_border
+        else if (self.focused)
+            style.focus_border
+        else if (self.hovered)
+            style.hover_border
+        else
+            style.border;
+        const border_width = if (self.focused and self.enabled) style.focus_width else style.border_width;
+        const s = safeScale(scale);
+        try commands.pushClip(physicalRect(clip, s));
+        errdefer commands.popClip() catch {};
+        if (fill.a != 0) try commands.fillRect(physicalRect(box, s), fill);
+        if (border.a != 0 and std.math.isFinite(border_width) and border_width > 0) {
+            try commands.strokeRect(physicalRect(box, s), border, physicalBorderWidth(border_width, s));
+        }
+        if (self.checked and style.check.a != 0) {
+            const inset = box.width * 0.28;
+            const mark = Rect{
+                .x = box.x + inset,
+                .y = box.y + inset,
+                .width = @max(0, box.width - inset * 2),
+                .height = @max(0, box.height - inset * 2),
+            };
+            if (paint.isDrawableRect(mark)) {
+                try commands.fillRect(physicalRect(mark, s), if (self.enabled) style.check else style.disabled_text);
+            }
+        }
+        try commands.popClip();
+    }
+
+    pub fn drawText(
+        self: Checkbox,
+        engine: font.Engine,
+        surface: font.Surface,
+        rect: Rect,
+        clip: Rect,
+        scale: f32,
+    ) void {
+        if (self.label.len == 0) return;
+        const visible = visibleRect(rect, clip) orelse return;
+        const padding = sanitizedPadding(self.style.padding);
+        const content = rect.inset(padding);
+        const box = self.boxRect(rect);
+        const gap = if (std.math.isFinite(self.style.gap) and self.style.gap > 0) self.style.gap else 0;
+        const text_rect = Rect{
+            .x = box.x + box.width + gap,
+            .y = content.y,
+            .width = @max(0, content.x + content.width - (box.x + box.width + gap)),
+            .height = content.height,
+        };
+        if (visibleRect(text_rect, visible) == null) return;
+        const color = if (self.enabled) self.style.text else self.style.disabled_text;
+        drawLineInRect(engine, surface, self.label, rect, clip, scale, self.style.font_size, color, .{
+            .top = padding.top,
+            .right = 0,
+            .bottom = padding.bottom,
+            .left = text_rect.x - rect.x,
+        }, .left);
+    }
+};
+
+/// Explicit style for a toggle switch.
+pub const SwitchStyle = struct {
+    track_off: Color = Color.rgb(51, 65, 85),
+    track_on: Color = Color.rgb(30, 91, 184),
+    disabled_track: Color = Color.rgb(30, 41, 59),
+    border: Color = Color.rgb(100, 116, 139),
+    focus_border: Color = Color.rgb(251, 191, 36),
+    disabled_border: Color = Color.rgb(70, 82, 100),
+    thumb: Color = Color.rgb(248, 250, 252),
+    disabled_thumb: Color = Color.rgb(120, 128, 140),
+    text: Color = Color.rgb(226, 232, 240),
+    disabled_text: Color = Color.rgb(120, 128, 140),
+    border_width: f32 = 1,
+    focus_width: f32 = 2,
+    track_width: f32 = 40,
+    track_height: f32 = 22,
+    thumb_padding: f32 = 3,
+    gap: f32 = 10,
+    font_size: f32 = 14,
+    padding: Edges = .{},
+};
+
+/// Retained toggle switch state and painting. `label` is borrowed.
+pub const Switch = struct {
+    label: []const u8 = "",
+    style: SwitchStyle = .{},
+    checked: bool = false,
+    enabled: bool = true,
+    hovered: bool = false,
+    pressed: bool = false,
+    focused: bool = false,
+
+    pub fn init(label: []const u8, style: SwitchStyle) Switch {
+        return .{ .label = label, .style = style };
+    }
+
+    pub fn setLabel(self: *Switch, label: []const u8) void {
+        self.label = label;
+    }
+
+    pub fn setStyle(self: *Switch, style: SwitchStyle) void {
+        self.style = style;
+    }
+
+    pub fn setChecked(self: *Switch, checked: bool) bool {
+        if (self.checked == checked) return false;
+        self.checked = checked;
+        return true;
+    }
+
+    pub fn toggle(self: *Switch) bool {
+        self.checked = !self.checked;
+        return self.checked;
+    }
+
+    pub fn setEnabled(self: *Switch, enabled: bool) bool {
+        if (self.enabled == enabled) return false;
+        self.enabled = enabled;
+        if (!enabled) {
+            self.hovered = false;
+            self.pressed = false;
+            self.focused = false;
+        }
+        return true;
+    }
+
+    pub fn setHovered(self: *Switch, hovered: bool) bool {
+        const next = hovered and self.enabled;
+        if (self.hovered == next) return false;
+        self.hovered = next;
+        return true;
+    }
+
+    pub fn setPressed(self: *Switch, pressed: bool) bool {
+        const next = pressed and self.enabled;
+        if (self.pressed == next) return false;
+        self.pressed = next;
+        return true;
+    }
+
+    pub fn setFocused(self: *Switch, focused: bool) bool {
+        const next = focused and self.enabled;
+        if (self.focused == next) return false;
+        self.focused = next;
+        return true;
+    }
+
+    pub fn semantics(self: Switch) Semantics {
+        return .{
+            .role = .@"switch",
+            .name = self.label,
+            .enabled = self.enabled,
+            .focused = self.focused and self.enabled,
+            .checked = self.checked,
+        };
+    }
+
+    fn trackSize(self: Switch) Size {
+        return .{
+            .width = if (std.math.isFinite(self.style.track_width) and self.style.track_width > 0) self.style.track_width else 40,
+            .height = if (std.math.isFinite(self.style.track_height) and self.style.track_height > 0) self.style.track_height else 22,
+        };
+    }
+
+    pub fn measure(self: Switch, engine: font.Engine, scale: f32) Size {
+        const padding = sanitizedPadding(self.style.padding);
+        const metrics = engine.measure(self.label, self.style.font_size, safeScale(scale));
+        const track = self.trackSize();
+        const gap = if (std.math.isFinite(self.style.gap) and self.style.gap > 0) self.style.gap else 0;
+        const label_width = if (self.label.len > 0) finiteNonNegative(metrics.width) else 0;
+        const height = @max(track.height, if (self.label.len > 0) finiteNonNegative(metrics.line_height) else 0);
+        return .{
+            .width = track.width + (if (self.label.len > 0) gap + label_width else 0) + padding.horizontal(),
+            .height = height + padding.vertical(),
+        };
+    }
+
+    fn trackRect(self: Switch, rect: Rect) Rect {
+        const padding = sanitizedPadding(self.style.padding);
+        const track = self.trackSize();
+        const content = rect.inset(padding);
+        return .{
+            .x = content.x,
+            .y = content.y + (content.height - track.height) / 2,
+            .width = track.width,
+            .height = track.height,
+        };
+    }
+
+    pub fn emitBackground(
+        self: Switch,
+        commands: *paint.CommandList,
+        rect: Rect,
+        clip: Rect,
+        scale: f32,
+    ) paint.CommandList.AppendError!void {
+        if (visibleRect(rect, clip) == null) return;
+        const style = self.style;
+        const track = self.trackRect(rect);
+        if (!paint.isDrawableRect(track)) return;
+        const fill = if (!self.enabled)
+            style.disabled_track
+        else if (self.checked)
+            style.track_on
+        else
+            style.track_off;
+        const border = if (!self.enabled)
+            style.disabled_border
+        else if (self.focused)
+            style.focus_border
+        else if (self.hovered)
+            style.border
+        else
+            style.border;
+        const border_width = if (self.focused and self.enabled) style.focus_width else style.border_width;
+        const s = safeScale(scale);
+        try commands.pushClip(physicalRect(clip, s));
+        errdefer commands.popClip() catch {};
+        if (fill.a != 0) try commands.fillRect(physicalRect(track, s), fill);
+        if (border.a != 0 and std.math.isFinite(border_width) and border_width > 0) {
+            try commands.strokeRect(physicalRect(track, s), border, physicalBorderWidth(border_width, s));
+        }
+        const pad = if (std.math.isFinite(style.thumb_padding) and style.thumb_padding > 0) style.thumb_padding else 0;
+        const thumb_width = @max(0, track.height - pad * 2);
+        const thumb_x = if (self.checked)
+            track.x + @max(0, track.width - pad - thumb_width)
+        else
+            track.x + pad;
+        const thumb = Rect{
+            .x = thumb_x,
+            .y = track.y + pad,
+            .width = thumb_width,
+            .height = thumb_width,
+        };
+        if (paint.isDrawableRect(thumb)) {
+            const thumb_color = if (self.enabled) style.thumb else style.disabled_thumb;
+            if (thumb_color.a != 0) try commands.fillRect(physicalRect(thumb, s), thumb_color);
+        }
+        try commands.popClip();
+    }
+
+    pub fn drawText(
+        self: Switch,
+        engine: font.Engine,
+        surface: font.Surface,
+        rect: Rect,
+        clip: Rect,
+        scale: f32,
+    ) void {
+        if (self.label.len == 0) return;
+        const visible = visibleRect(rect, clip) orelse return;
+        const padding = sanitizedPadding(self.style.padding);
+        const content = rect.inset(padding);
+        const track = self.trackRect(rect);
+        const gap = if (std.math.isFinite(self.style.gap) and self.style.gap > 0) self.style.gap else 0;
+        const text_x = track.x + track.width + gap;
+        const text_rect = Rect{
+            .x = text_x,
+            .y = content.y,
+            .width = @max(0, content.x + content.width - text_x),
+            .height = content.height,
+        };
+        if (visibleRect(text_rect, visible) == null) return;
+        const color = if (self.enabled) self.style.text else self.style.disabled_text;
+        drawLineInRect(engine, surface, self.label, rect, clip, scale, self.style.font_size, color, .{
+            .top = padding.top,
+            .right = 0,
+            .bottom = padding.bottom,
+            .left = text_x - rect.x,
+        }, .left);
+    }
+};
+
+/// Explicit style for a determinate progress bar.
+pub const ProgressBarStyle = struct {
+    track: Color = Color.rgb(30, 41, 59),
+    fill: Color = Color.rgb(59, 130, 246),
+    border: Color = Color.rgb(71, 85, 105),
+    border_width: f32 = 1,
+    /// Preferred logical height. Non-finite or non-positive values fall back
+    /// to 12.
+    height: f32 = 12,
+    /// Minimum logical width used for intrinsic measurement.
+    min_width: f32 = 160,
+};
+
+/// Non-interactive determinate progress bar with normalized 0..1 value.
+pub const ProgressBar = struct {
+    value: f32 = 0,
+    style: ProgressBarStyle = .{},
+
+    pub fn init(value: f32, style: ProgressBarStyle) ProgressBar {
+        return .{ .value = clamp01(value), .style = style };
+    }
+
+    pub fn setValue(self: *ProgressBar, value: f32) bool {
+        const next = clamp01(value);
+        if (self.value == next) return false;
+        self.value = next;
+        return true;
+    }
+
+    pub fn setStyle(self: *ProgressBar, style: ProgressBarStyle) void {
+        self.style = style;
+    }
+
+    pub fn semantics(self: ProgressBar) Semantics {
+        return .{
+            .role = .progress_bar,
+            .name = "",
+            .enabled = true,
+            .focused = false,
+            .value = clamp01(self.value),
+        };
+    }
+
+    pub fn measure(self: ProgressBar, engine: font.Engine, scale: f32) Size {
+        _ = engine;
+        _ = scale;
+        const width = if (std.math.isFinite(self.style.min_width) and self.style.min_width > 0) self.style.min_width else 0;
+        const height = if (std.math.isFinite(self.style.height) and self.style.height > 0) self.style.height else 12;
+        return .{ .width = width, .height = height };
+    }
+
+    pub fn emitBackground(
+        self: ProgressBar,
+        commands: *paint.CommandList,
+        rect: Rect,
+        clip: Rect,
+        scale: f32,
+    ) paint.CommandList.AppendError!void {
+        if (visibleRect(rect, clip) == null) return;
+        const style = self.style;
+        if (!paint.isDrawableRect(rect)) return;
+        const s = safeScale(scale);
+        try commands.pushClip(physicalRect(clip, s));
+        errdefer commands.popClip() catch {};
+        if (style.track.a != 0) try commands.fillRect(physicalRect(rect, s), style.track);
+        const fraction = clamp01(self.value);
+        if (fraction > 0 and style.fill.a != 0) {
+            const fill_rect = Rect{
+                .x = rect.x,
+                .y = rect.y,
+                .width = rect.width * fraction,
+                .height = rect.height,
+            };
+            if (paint.isDrawableRect(fill_rect)) {
+                try commands.fillRect(physicalRect(fill_rect, s), style.fill);
+            }
+        }
+        if (style.border.a != 0 and std.math.isFinite(style.border_width) and style.border_width > 0) {
+            try commands.strokeRect(physicalRect(rect, s), style.border, physicalBorderWidth(style.border_width, s));
+        }
+        try commands.popClip();
+    }
+
+    pub fn drawText(self: ProgressBar, engine: font.Engine, surface: font.Surface, rect: Rect, clip: Rect, scale: f32) void {
+        _ = self;
+        _ = engine;
+        _ = surface;
+        _ = rect;
+        _ = clip;
+        _ = scale;
+    }
+};
+
+fn clamp01(value: f32) f32 {
+    if (!std.math.isFinite(value)) return 0;
+    if (value <= 0) return 0;
+    if (value >= 1) return 1;
+    return value;
+}
+
 /// Tagged union of built-in controls. `.none` is a layout-only node. All
 /// payloads are plain values with borrowed text slices.
 pub const Widget = union(enum) {
@@ -1276,6 +1797,9 @@ pub const Widget = union(enum) {
     button: Button,
     text_input: TextInput,
     scroll_list: ScrollList,
+    checkbox: Checkbox,
+    @"switch": Switch,
+    progress_bar: ProgressBar,
 
     /// Semantic description derived from retained control state.
     pub fn semantics(self: Widget) Semantics {
@@ -1286,6 +1810,9 @@ pub const Widget = union(enum) {
             .button => |button| button.semantics(),
             .text_input => |text_input| text_input.semantics(),
             .scroll_list => |list| list.semantics(),
+            .checkbox => |checkbox| checkbox.semantics(),
+            .@"switch" => |switch_value| switch_value.semantics(),
+            .progress_bar => |progress| progress.semantics(),
         };
     }
 
@@ -1299,6 +1826,9 @@ pub const Widget = union(enum) {
             .button => |button| button.measure(engine, scale),
             .text_input => |text_input| text_input.measure(engine, scale),
             .scroll_list => |list| list.measure(engine, scale),
+            .checkbox => |checkbox| checkbox.measure(engine, scale),
+            .@"switch" => |switch_value| switch_value.measure(engine, scale),
+            .progress_bar => |progress| progress.measure(engine, scale),
         };
     }
 
@@ -1317,6 +1847,9 @@ pub const Widget = union(enum) {
             .button => |button| button.emitBackground(commands, rect, clip, scale),
             .text_input => |text_input| text_input.emitBackground(commands, rect, clip, scale),
             .scroll_list => |list| list.emitBackground(commands, rect, clip, scale),
+            .checkbox => |checkbox| checkbox.emitBackground(commands, rect, clip, scale),
+            .@"switch" => |switch_value| switch_value.emitBackground(commands, rect, clip, scale),
+            .progress_bar => |progress| progress.emitBackground(commands, rect, clip, scale),
         };
     }
 
@@ -1352,6 +1885,9 @@ pub const Widget = union(enum) {
             .button => |button| button.drawText(engine, surface, rect, clip, scale),
             .text_input => |text_input| text_input.drawText(engine, surface, rect, clip, scale),
             .scroll_list => |list| list.drawText(engine, surface, rect, clip, scale),
+            .checkbox => |checkbox| checkbox.drawText(engine, surface, rect, clip, scale),
+            .@"switch" => |switch_value| switch_value.drawText(engine, surface, rect, clip, scale),
+            .progress_bar => |progress| progress.drawText(engine, surface, rect, clip, scale),
         }
     }
 
@@ -1372,7 +1908,15 @@ pub const Widget = union(enum) {
                 text_input.setText(new_text);
                 return true;
             },
-            .none, .panel, .scroll_list => false,
+            .checkbox => |*checkbox| {
+                checkbox.setLabel(new_text);
+                return true;
+            },
+            .@"switch" => |*switch_value| {
+                switch_value.setLabel(new_text);
+                return true;
+            },
+            .none, .panel, .scroll_list, .progress_bar => false,
         };
     }
 
@@ -1383,6 +1927,8 @@ pub const Widget = union(enum) {
             .button => |*button| button.setEnabled(enabled),
             .text_input => |*text_input| text_input.setEnabled(enabled),
             .scroll_list => |*list| list.setEnabled(enabled),
+            .checkbox => |*checkbox| checkbox.setEnabled(enabled),
+            .@"switch" => |*switch_value| switch_value.setEnabled(enabled),
             else => false,
         };
     }
@@ -1392,7 +1938,9 @@ pub const Widget = union(enum) {
             .label => |label| label.text,
             .button => |button| button.label,
             .text_input => |text_input| text_input.text,
-            .none, .panel, .scroll_list => "",
+            .checkbox => |checkbox| checkbox.label,
+            .@"switch" => |switch_value| switch_value.label,
+            .none, .panel, .scroll_list, .progress_bar => "",
         };
     }
 
@@ -1434,6 +1982,48 @@ pub const Widget = union(enum) {
     pub fn asScrollListConst(self: *const Widget) ?*const ScrollList {
         return switch (self.*) {
             .scroll_list => |*list| list,
+            else => null,
+        };
+    }
+
+    pub fn asCheckbox(self: *Widget) ?*Checkbox {
+        return switch (self.*) {
+            .checkbox => |*checkbox| checkbox,
+            else => null,
+        };
+    }
+
+    pub fn asCheckboxConst(self: *const Widget) ?*const Checkbox {
+        return switch (self.*) {
+            .checkbox => |*checkbox| checkbox,
+            else => null,
+        };
+    }
+
+    pub fn asSwitch(self: *Widget) ?*Switch {
+        return switch (self.*) {
+            .@"switch" => |*switch_value| switch_value,
+            else => null,
+        };
+    }
+
+    pub fn asSwitchConst(self: *const Widget) ?*const Switch {
+        return switch (self.*) {
+            .@"switch" => |*switch_value| switch_value,
+            else => null,
+        };
+    }
+
+    pub fn asProgressBar(self: *Widget) ?*ProgressBar {
+        return switch (self.*) {
+            .progress_bar => |*progress| progress,
+            else => null,
+        };
+    }
+
+    pub fn asProgressBarConst(self: *const Widget) ?*const ProgressBar {
+        return switch (self.*) {
+            .progress_bar => |*progress| progress,
             else => null,
         };
     }
@@ -1873,4 +2463,104 @@ test "scroll list virtualizes visible rows, clamps scroll and reports semantics"
         }
     }
     try testing.expect(saw_list);
+}
+
+test "checkbox and switch toggle, measure, paint state and expose semantics" {
+    var bitmap = font.BitmapEngine.init();
+    const engine = bitmap.engine();
+    var checkbox = Checkbox.init("Remember", .{ .font_size = 14, .box_size = 18, .gap = 8 });
+    const measure = checkbox.measure(engine, 1);
+    try testing.expect(measure.width > 18 + 8);
+    try testing.expect(measure.height >= 18);
+    try testing.expect(checkbox.semantics().role == .checkbox);
+    try testing.expect(checkbox.semantics().checked == false);
+    try testing.expect(checkbox.toggle());
+    try testing.expect(checkbox.semantics().checked == true);
+    try testing.expect(checkbox.setFocused(true));
+    try testing.expect(checkbox.semantics().focused);
+    try testing.expect(checkbox.setHovered(true));
+    try testing.expect(checkbox.setPressed(true));
+    try testing.expect(checkbox.setEnabled(false));
+    try testing.expect(!checkbox.hovered and !checkbox.pressed and !checkbox.focused);
+    try testing.expect(!checkbox.setHovered(true));
+
+    const rect = Rect{ .x = 0, .y = 0, .width = 140, .height = 28 };
+    var command_storage: [32]paint.Command = undefined;
+    var commands = paint.CommandList.initFixed(command_storage[0..]);
+    try commands.clear(Color.black);
+    _ = checkbox.setEnabled(true);
+    checkbox.checked = true;
+    try checkbox.emitBackground(&commands, rect, rect, 1);
+    var saw_check = false;
+    for (commands.slice()) |command| {
+        switch (command) {
+            .fill_rect => |fill| if (fill.color.eql(checkbox.style.check)) {
+                saw_check = true;
+            },
+            else => {},
+        }
+    }
+    try testing.expect(saw_check);
+
+    var switch_value = Switch.init("Enabled", .{ .track_width = 40, .track_height = 22, .gap = 10 });
+    try testing.expect(switch_value.measure(engine, 1).width > 40 + 10);
+    try testing.expect(switch_value.semantics().role == .@"switch");
+    try testing.expect(switch_value.semantics().checked == false);
+    try testing.expect(switch_value.toggle());
+    try testing.expect(switch_value.semantics().checked == true);
+    try testing.expect(switch_value.setFocused(true));
+    try testing.expect(switch_value.semantics().focused);
+
+    var widget: Widget = .{ .checkbox = checkbox };
+    try testing.expect(widget.asCheckbox() != null);
+    try testing.expect(widget.semantics().role == .checkbox);
+    try testing.expect(widget.setText("Renamed"));
+    try testing.expectEqualStrings("Renamed", widget.text());
+    try testing.expect(widget.setEnabled(false));
+    try testing.expect(!widget.asCheckbox().?.enabled);
+    widget = .{ .@"switch" = switch_value };
+    try testing.expect(widget.asSwitch() != null);
+    try testing.expect(widget.semantics().checked == true);
+    try testing.expect(widget.setText("Mode"));
+    try testing.expectEqualStrings("Mode", widget.text());
+}
+
+test "progress bar clamps value, emits proportional fill and reports semantics" {
+    var progress = ProgressBar.init(1.5, .{ .min_width = 120, .height = 10 });
+    try testing.expectEqual(@as(f32, 1), progress.value);
+    try testing.expect(progress.semantics().role == .progress_bar);
+    try testing.expectEqual(@as(?f32, 1), progress.semantics().value);
+    try testing.expect(progress.setValue(0.25));
+    try testing.expectEqual(@as(f32, 0.25), progress.value);
+    try testing.expect(!progress.setValue(0.25));
+    try testing.expect(progress.setValue(std.math.nan(f32)));
+    try testing.expectEqual(@as(f32, 0), progress.value);
+    try testing.expect(progress.setValue(0.5));
+    var bitmap = font.BitmapEngine.init();
+    const measure = progress.measure(bitmap.engine(), 1);
+    try testing.expectEqual(@as(f32, 120), measure.width);
+    try testing.expectEqual(@as(f32, 10), measure.height);
+
+    const rect = Rect{ .x = 0, .y = 0, .width = 100, .height = 10 };
+    var command_storage: [16]paint.Command = undefined;
+    var commands = paint.CommandList.initFixed(command_storage[0..]);
+    try commands.clear(Color.black);
+    try progress.emitBackground(&commands, rect, rect, 1);
+    var saw_fill = false;
+    for (commands.slice()) |command| {
+        switch (command) {
+            .fill_rect => |fill| {
+                if (fill.color.eql(progress.style.fill)) {
+                    saw_fill = true;
+                    try testing.expectApproxEqAbs(@as(f32, 50), fill.rect.width, 0.001);
+                }
+            },
+            else => {},
+        }
+    }
+    try testing.expect(saw_fill);
+    var widget: Widget = .{ .progress_bar = progress };
+    try testing.expect(widget.asProgressBar() != null);
+    try testing.expect(!widget.setText("nope"));
+    try testing.expect(!widget.setEnabled(false));
 }

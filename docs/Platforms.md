@@ -52,7 +52,8 @@ Capabilities implemented in the initial adapter and example:
   deliver input and run layout/semantics/paint, and `Host.present` presents the
   frame. Runtime deadlines/timers and asynchronous presentation are not used.
 - Retained `app.App` control tree with panel/label/button controls, a
-  single-line text input and a 24-row virtual scroll list; focus, pointer
+  single-line text input, a 24-row virtual scroll list, checkbox, switch and
+  progress bar; flex-wrap/justify/align control row; focus, pointer
   capture/drag selection, keyboard navigation, semantic cache and fixed storage.
 - Text-input operations: UTF-8 insertion/deletion, caret movement, Shift/drag
   selection, Cmd/Ctrl+A/C/X/V through host clipboard hooks, Enter action
@@ -84,11 +85,11 @@ Explicit limitations:
 
 Verification recorded on the host above (2026-12-31):
 
-- `zig build test`: 126/126 passed; `zig build test -Dreactive=true`: 126/126
+- `zig build test`: 134/134 passed; `zig build test -Dreactive=true`: 134/134
   passed.
-- `zig build test-macos`: 155/155 passed, including adapter conversion,
-  CoreText, showcase, text-input/list/controls tests and example layout/helper
-  tests.
+- `zig build test-macos`: 163/163 passed, including adapter conversion,
+  CoreText, showcase, layout/controls/toggle/progress tests and example
+  layout/helper tests.
 - `zig build` produced `zig-out/bin/ziv-macos` (Mach-O 64-bit arm64). Launching
   it directly opened a visible layer-0 on-screen window reported by
   `CGWindowListCopyWindowInfo` as 760x732 points including the title bar. The

@@ -17,7 +17,7 @@ modules; enabling `-Dreactive=true` additionally exposes `reactive` and
 | `ziv` | Public entry point and build-time selection | All headless modules, optionally `reactive` and `binding` |
 | `core` | Persistent nodes, scene identity, hierarchy and invalidation flags | No reactive or platform runtime |
 | `geometry` | Logical points, sizes, edges and half-open rectangles | None |
-| `layout` | Retained box layout, constraints and geometry cache | `geometry` |
+| `layout` | Retained flexbox-style box layout: fixed/percent/flex sizing, wrapping, justify/align, per-axis gaps, min/max, aspect ratio, relative/absolute placement and geometry cache | `geometry` |
 | `paint` | Backend-independent draw commands and clip values | `geometry` |
 | `software` | Deterministic RGBA software rasterizer | `geometry`, `paint` |
 | `input` | Hit testing, focus, pointer capture and typed event routing | `core`, `geometry` |
@@ -25,7 +25,7 @@ modules; enabling `-Dreactive=true` additionally exposes `reactive` and
 | `runtime` | Host-driven update phases, deadlines, wakeups and backpressure | Caller-provided host/hooks |
 | `bitmap_font` | Deterministic built-in 5x7 pixel font for printable ASCII, with `?` fallback, measurement and clipped pixel drawing; no atlas or allocator | `geometry`, `paint`, `software` |
 | `font` | Borrowed font vtable for logical metrics and software glyph rasterization; built-in bitmap engine and `text.Metrics` adapter; no platform or allocator ownership | `geometry`, `paint`, `software`, `bitmap_font`, `text` |
-| `controls` | Retained headless panel/label/button, single-line text-input and virtual scroll-list values with measurement, clipped painting, selection/caret/composition decorations and semantic descriptions; no scene, input or platform resources | `geometry`, `paint`, `font` |
+| `controls` | Retained headless panel/label/button, single-line text-input, virtual scroll-list, checkbox, toggle-switch and progress-bar values with measurement, clipped painting, selection/caret/composition decorations and semantic state; no scene, input or platform resources | `geometry`, `paint`, `font` |
 | `app` | Fixed-capacity retained integration: scene/layout records, control state, per-input text/composition buffers, hit targets, semantic cache, command/clip storage, virtual-list scroll/selection, clipboard hooks and synchronous callbacks | `core`, `geometry`, `layout`, `input`, `paint`, `software`, `font`, `controls` |
 | `showcase` | Fixed-storage interactive demo composing scene, layout, input, text, paint, software rendering and bitmap text; not used by the native window example | `core`, `geometry`, `input`, `layout`, `paint`, `software`, `text`, `bitmap_font` |
 | `platform/macos` | macOS adapter and AppKit Objective-C shim: window lifecycle, native events, software RGBA presentation | `window.m`/`window.h` (Cocoa/CoreGraphics), Zig adapter selected by `build.zig` only for macOS targets |
@@ -72,9 +72,10 @@ global registries.
 
 The macOS example is wired outside the default library build.
 `src/examples/macos_window.zig` is the example entry point; it composes
-`app.App` with panel/label/button, a text input and a virtual scroll list, a
-CoreText `font.Engine`, macOS pasteboard clipboard hooks, the macOS window
-adapter and a host-driven `runtime.Runtime` loop. `src/showcase.zig`
+`app.App` with panel/label/button, a text input, a virtual scroll list,
+checkbox, switch and progress bar, a flex-wrap control row, a CoreText
+`font.Engine`, macOS pasteboard clipboard hooks, the macOS window adapter and a
+host-driven `runtime.Runtime` loop. `src/showcase.zig`
 remains a separate fixed-storage lower-level feature demo composed from scene,
 layout, input, text, paint, software rendering and bitmap text. `macos_root.zig`
 is the build-root module glue that re-exports the example entry point (so the
@@ -131,13 +132,13 @@ the remaining integration work is tracked in the [roadmap](Roadmap.md).
 | Owner | Status and responsibility | Contract |
 | --- | --- | --- |
 | Application | Owns storage, scene and host integration | Choose capacities, capabilities and lifetime; see [Memory](Memory.md) |
-| UI library | `controls` panel/label/button, single-line text input with selection/caret/clipboard/IME preview and virtual scroll list; `app` fixed-capacity integration and clipboard hooks; themes, navigation, multi-line/rich text and accessibility actions planned | Use the public imperative API; declarative helpers are optional |
+| UI library | `controls` panel/label/button, single-line text input with selection/caret/clipboard/IME preview, virtual scroll list, checkbox, switch and progress bar; `app` fixed-capacity integration and clipboard hooks; themes, navigation, multi-line/rich text and accessibility actions planned | Use the public imperative API; declarative helpers are optional |
 | Binding | Opt-in experiment for stable standalone `Node` values | Resolve the destination at use time; see [Reactive](Reactive.md) |
 | Scene | `core`: identity, hierarchy and pending work kinds | Keep IDs valid across storage growth; see [Scene](Scene.md) |
 | Input | `input`: hit test, route, capture and focus foundation | Use scene IDs and committed geometry; handle keyboard and IME |
-| Layout | `layout`: constraints, box layout and geometry cache | Cache only while constraints, content and relevant metrics match |
+| Layout | `layout`: flexbox-style constraints, wrap/justify/align, per-axis gaps, min/max, aspect ratio, relative/absolute insets and geometry cache | Cache only while constraints, content and relevant metrics match |
 | Text | `text`: UTF-8 clusters and greedy line wrapping; `font`: borrowed metrics/rasterization vtable with bitmap engine and macOS CoreText system-font adapter; `controls`/`app`: single-line text input with caret, selection, clipboard and IME preview | Single-line editing exists; multi-line/rich text, full shaping beyond CoreText, and non-macOS system fonts still planned |
-| Accessibility | `app`: cached semantic entries with role, name, rect and state for panels, labels, buttons, text inputs and lists; native action routing/accessibility bridge planned | Support nonvisual interaction independently of paint |
+| Accessibility | `app`: cached semantic entries with role, name, rect, state, checked and progress value for panels, labels, buttons, text inputs, lists and toggles; native action routing/accessibility bridge planned | Support nonvisual interaction independently of paint |
 | Paint | `paint`: backend-independent draw commands | Describe drawing and clipping without native window or GPU objects |
 | Renderer | `software`: synchronous deterministic rasterizer | Queued/asynchronous backend completion and resource lifetime still planned |
 | Host adapter | `runtime`: host update phases, wakeups and backpressure; `platform/macos`: initial AppKit window/event/presentation adapter driven through `runtime` by the macOS example; `platform/coretext`: macOS system-font engine | Let the application drive the [runtime](Runtime.md); native adapters beyond the initial macOS example still planned |

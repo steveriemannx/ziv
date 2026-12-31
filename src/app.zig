@@ -48,9 +48,11 @@
 //! ## Input and callbacks
 //!
 //! Pointer and keyboard input use committed hit targets plus `input.InputState`.
-//! Enabled, effectively visible buttons, text inputs and virtual lists receive
-//! pointer input and focus; hidden subtrees are skipped by hit targets,
-//! rendering and semantics. Text inputs support single-line UTF-8 insertion,
+//! Enabled, effectively visible buttons, checkboxes, switches, text inputs and
+//! virtual lists receive pointer input and focus; hidden subtrees are skipped
+//! by hit targets, rendering and semantics. Checkboxes/switches toggle on
+//! pointer release or keyboard activation; progress bars are non-interactive
+//! and expose normalized semantic values. Text inputs support single-line UTF-8 insertion,
 //! backspace/delete, arrow/home/end navigation, Shift selection, drag
 //! selection, Cmd/Ctrl+A/C/X/V through optional clipboard hooks, Enter action
 //! invocation and IME composition preview/commit/cancel. Virtual lists render
@@ -117,6 +119,8 @@ pub const SemanticsEntry = struct {
     hovered: bool,
     pressed: bool,
     visible: bool,
+    checked: ?bool = null,
+    value: ?f32 = null,
 };
 
 pub const Viewport = struct {
@@ -314,7 +318,7 @@ pub const App = struct {
 
     fn measureWidget(self: *const App, widget: controls.Widget) geometry.Size {
         return switch (widget) {
-            .label, .button, .text_input, .scroll_list => widget.measure(self.engine, self.viewport.scale),
+            .label, .button, .text_input, .scroll_list, .checkbox, .@"switch", .progress_bar => widget.measure(self.engine, self.viewport.scale),
             .none, .panel => .{},
         };
     }
@@ -323,7 +327,7 @@ pub const App = struct {
         for (&self.records) |*rec| {
             if (!rec.active) continue;
             switch (rec.widget) {
-                .label, .button, .text_input, .scroll_list => {
+                .label, .button, .text_input, .scroll_list, .checkbox, .@"switch", .progress_bar => {
                     const size = rec.widget.measure(self.engine, self.viewport.scale);
                     rec.content_size = size;
                     self.layout_engine.setContentSize(rec.layout_id, size);
@@ -372,7 +376,7 @@ pub const App = struct {
         }
 
         const content_size = switch (widget) {
-            .label, .button, .text_input, .scroll_list => self.measureWidget(widget),
+            .label, .button, .text_input, .scroll_list, .checkbox, .@"switch", .progress_bar => self.measureWidget(widget),
             .none, .panel => spec.content_size,
         };
         const layout_id = self.layout_engine.createNode(spec.style, content_size) catch |err| switch (err) {
@@ -538,7 +542,7 @@ pub const App = struct {
         const index = self.findRecordIndex(node) orelse return error.InvalidNode;
         const rec = &self.records[index];
         switch (rec.widget) {
-            .label, .button => {
+            .label, .button, .checkbox, .@"switch" => {
                 _ = rec.widget.setText(text_value);
                 const size = rec.widget.measure(self.engine, self.viewport.scale);
                 rec.content_size = size;
@@ -557,7 +561,7 @@ pub const App = struct {
                 }
                 self.syncTextInputWidget(index, node);
             },
-            .none, .panel, .scroll_list => {},
+            .none, .panel, .scroll_list, .progress_bar => {},
         }
     }
 
@@ -597,6 +601,8 @@ pub const App = struct {
                 break :blk did_change;
             },
             .scroll_list => |*list| list.setEnabled(enabled),
+            .checkbox => |*checkbox| checkbox.setEnabled(enabled),
+            .@"switch" => |*switch_value| switch_value.setEnabled(enabled),
             else => false,
         };
         if (!changed) return;
@@ -645,6 +651,34 @@ pub const App = struct {
                 .scroll_list => |*list| {
                     if (list.focused) {
                         list.focused = false;
+                        changed = true;
+                    }
+                },
+                .checkbox => |*checkbox| {
+                    if (checkbox.hovered) {
+                        checkbox.hovered = false;
+                        changed = true;
+                    }
+                    if (checkbox.pressed) {
+                        checkbox.pressed = false;
+                        changed = true;
+                    }
+                    if (checkbox.focused) {
+                        checkbox.focused = false;
+                        changed = true;
+                    }
+                },
+                .@"switch" => |*switch_value| {
+                    if (switch_value.hovered) {
+                        switch_value.hovered = false;
+                        changed = true;
+                    }
+                    if (switch_value.pressed) {
+                        switch_value.pressed = false;
+                        changed = true;
+                    }
+                    if (switch_value.focused) {
+                        switch_value.focused = false;
                         changed = true;
                     }
                 },
@@ -735,6 +769,33 @@ pub const App = struct {
             .button => |button| button.enabled,
             .text_input => |text_input| text_input.enabled,
             .scroll_list => |list| list.enabled,
+            .checkbox => |checkbox| checkbox.enabled,
+            .@"switch" => |switch_value| switch_value.enabled,
+            else => false,
+        };
+    }
+
+    fn widgetActivatable(widget: controls.Widget) bool {
+        return switch (widget) {
+            .button, .checkbox, .@"switch" => true,
+            else => false,
+        };
+    }
+
+    fn widgetHovered(widget: controls.Widget) bool {
+        return switch (widget) {
+            .button => |button| button.hovered and button.enabled,
+            .checkbox => |checkbox| checkbox.hovered and checkbox.enabled,
+            .@"switch" => |switch_value| switch_value.hovered and switch_value.enabled,
+            else => false,
+        };
+    }
+
+    fn widgetPressed(widget: controls.Widget) bool {
+        return switch (widget) {
+            .button => |button| button.pressed and button.enabled,
+            .checkbox => |checkbox| checkbox.pressed and checkbox.enabled,
+            .@"switch" => |switch_value| switch_value.pressed and switch_value.enabled,
             else => false,
         };
     }
@@ -791,7 +852,6 @@ pub const App = struct {
             if (self.semantic_count < max_semantics) {
                 const rec = &self.records[index];
                 const sem = rec.widget.semantics();
-                const button = rec.widget.asButtonConst();
                 self.semantic_entries[self.semantic_count] = .{
                     .node = id,
                     .role = sem.role,
@@ -799,9 +859,11 @@ pub const App = struct {
                     .rect = self.layout_engine.rect(rec.layout_id),
                     .enabled = sem.enabled,
                     .focused = sem.focused,
-                    .hovered = if (button) |b| (b.hovered and b.enabled) else false,
-                    .pressed = if (button) |b| (b.pressed and b.enabled) else false,
+                    .hovered = widgetHovered(rec.widget),
+                    .pressed = widgetPressed(rec.widget),
                     .visible = true,
+                    .checked = sem.checked,
+                    .value = sem.value,
                 };
                 self.semantic_count += 1;
             }
@@ -884,6 +946,54 @@ pub const App = struct {
         };
     }
 
+    pub fn checkboxState(self: *App, node: core.NodeId) ?controls.Checkbox {
+        const index = self.findRecordIndex(node) orelse return null;
+        return switch (self.records[index].widget) {
+            .checkbox => |checkbox| checkbox,
+            else => null,
+        };
+    }
+
+    pub fn switchState(self: *App, node: core.NodeId) ?controls.Switch {
+        const index = self.findRecordIndex(node) orelse return null;
+        return switch (self.records[index].widget) {
+            .@"switch" => |switch_value| switch_value,
+            else => null,
+        };
+    }
+
+    pub fn progressBarState(self: *App, node: core.NodeId) ?controls.ProgressBar {
+        const index = self.findRecordIndex(node) orelse return null;
+        return switch (self.records[index].widget) {
+            .progress_bar => |progress| progress,
+            else => null,
+        };
+    }
+
+    /// Sets checked state for a checkbox or switch. Returns true when changed.
+    pub fn setChecked(self: *App, node: core.NodeId, checked: bool) error{InvalidNode}!bool {
+        const index = self.findRecordIndex(node) orelse return error.InvalidNode;
+        const changed = switch (self.records[index].widget) {
+            .checkbox => |*checkbox| checkbox.setChecked(checked),
+            .@"switch" => |*switch_value| switch_value.setChecked(checked),
+            else => false,
+        };
+        if (changed) self.requestPaintSemantics(node);
+        return changed;
+    }
+
+    /// Sets normalized 0..1 progress value for a progress bar. Returns true
+    /// when changed.
+    pub fn setProgress(self: *App, node: core.NodeId, value: f32) error{InvalidNode}!bool {
+        const index = self.findRecordIndex(node) orelse return error.InvalidNode;
+        const changed = switch (self.records[index].widget) {
+            .progress_bar => |*progress| progress.setValue(value),
+            else => false,
+        };
+        if (changed) self.requestPaintSemantics(node);
+        return changed;
+    }
+
     pub fn focusedNode(self: *const App) ?core.NodeId {
         return self.input_state.focusedNode();
     }
@@ -935,6 +1045,8 @@ pub const App = struct {
                     _ = list.ensureSelectedVisible(rect);
                 }
             },
+            .checkbox => |*checkbox| changed = checkbox.setFocused(focused),
+            .@"switch" => |*switch_value| changed = switch_value.setFocused(focused),
             else => {},
         }
         if (changed) self.requestPaintSemantics(id);
@@ -964,15 +1076,16 @@ pub const App = struct {
         for (&self.records) |*rec| {
             if (!rec.active) continue;
             const id = rec.scene_id orelse continue;
-            switch (rec.widget) {
-                .button => |*button| {
-                    const want = if (hovered) |h| h.eql(id) else false;
-                    if (button.setHovered(want)) {
-                        changed = true;
-                        self.requestPaintSemantics(id);
-                    }
-                },
-                else => {},
+            const want = if (hovered) |h| h.eql(id) else false;
+            const state_changed = switch (rec.widget) {
+                .button => |*button| button.setHovered(want),
+                .checkbox => |*checkbox| checkbox.setHovered(want),
+                .@"switch" => |*switch_value| switch_value.setHovered(want),
+                else => false,
+            };
+            if (state_changed) {
+                changed = true;
+                self.requestPaintSemantics(id);
             }
         }
         return hovered != null or changed;
@@ -1034,11 +1147,26 @@ pub const App = struct {
                 const target = routed.target;
                 _ = self.focusNode(target);
                 if (self.findRecordIndex(target)) |index| {
-                    if (self.records[index].widget.asButton()) |button| {
-                        var changed = false;
-                        if (button.setHovered(true)) changed = true;
-                        if (button.setPressed(true)) changed = true;
-                        if (changed) self.requestPaintSemantics(target);
+                    const record = &self.records[index];
+                    var activation_changed = false;
+                    switch (record.widget) {
+                        .button => |*button| {
+                            if (button.setHovered(true)) activation_changed = true;
+                            if (button.setPressed(true)) activation_changed = true;
+                        },
+                        .checkbox => |*checkbox| {
+                            if (checkbox.setHovered(true)) activation_changed = true;
+                            if (checkbox.setPressed(true)) activation_changed = true;
+                        },
+                        .@"switch" => |*switch_value| {
+                            if (switch_value.setHovered(true)) activation_changed = true;
+                            if (switch_value.setPressed(true)) activation_changed = true;
+                        },
+                        else => {},
+                    }
+                    if (activation_changed) self.requestPaintSemantics(target);
+                    if (record.widget.asButton() != null or record.widget.asCheckbox() != null or record.widget.asSwitch() != null) {
+                        // activation state already updated above
                     } else if (self.textInputPtr(index) != null) {
                         // Clicking places the caret and starts a potential drag
                         // selection anchored at that position.
@@ -1088,12 +1216,25 @@ pub const App = struct {
                 const hover_live = self.updateHover(event.position);
                 if (captured) |target| {
                     if (self.findRecordIndex(target)) |index| {
-                        if (self.records[index].widget.asButton()) |button| {
-                            if (button.enabled and button.pressed) {
-                                const inside = self.nodeRect(target).contains(event.position) and
-                                    self.isEffectivelyVisible(target);
+                        const is_activatable = widgetActivatable(self.records[index].widget);
+                        if (is_activatable) {
+                            const inside = self.nodeRect(target).contains(event.position) and
+                                self.isEffectivelyVisible(target);
+                            const pressed = switch (self.records[index].widget) {
+                                .button => |button| button.enabled and button.pressed,
+                                .checkbox => |checkbox| checkbox.enabled and checkbox.pressed,
+                                .@"switch" => |switch_value| switch_value.enabled and switch_value.pressed,
+                                else => false,
+                            };
+                            if (pressed) {
                                 if (inside) return self.activate(target);
-                                if (button.setPressed(false)) self.requestPaintSemantics(target);
+                                const cleared = switch (self.records[index].widget) {
+                                    .button => |*button| button.setPressed(false),
+                                    .checkbox => |*checkbox| checkbox.setPressed(false),
+                                    .@"switch" => |*switch_value| switch_value.setPressed(false),
+                                    else => false,
+                                };
+                                if (cleared) self.requestPaintSemantics(target);
                                 return true;
                             }
                         }
@@ -1146,6 +1287,36 @@ pub const App = struct {
                                     changed = true;
                                     self.requestPaintSemantics(id);
                                 }
+                            }
+                        },
+                        .checkbox => |*checkbox| {
+                            var state_changed = false;
+                            if (checkbox.pressed) {
+                                _ = checkbox.setPressed(false);
+                                state_changed = true;
+                            }
+                            if (checkbox.hovered) {
+                                _ = checkbox.setHovered(false);
+                                state_changed = true;
+                            }
+                            if (state_changed) {
+                                changed = true;
+                                self.requestPaintSemantics(id);
+                            }
+                        },
+                        .@"switch" => |*switch_value| {
+                            var state_changed = false;
+                            if (switch_value.pressed) {
+                                _ = switch_value.setPressed(false);
+                                state_changed = true;
+                            }
+                            if (switch_value.hovered) {
+                                _ = switch_value.setHovered(false);
+                                state_changed = true;
+                            }
+                            if (state_changed) {
+                                changed = true;
+                                self.requestPaintSemantics(id);
                             }
                         },
                         else => {},
@@ -1533,6 +1704,14 @@ pub const App = struct {
         const action = self.records[index].action;
         switch (self.records[index].widget) {
             .button => |*button| _ = button.setPressed(false),
+            .checkbox => |*checkbox| {
+                _ = checkbox.setPressed(false);
+                _ = checkbox.toggle();
+            },
+            .@"switch" => |*switch_value| {
+                _ = switch_value.setPressed(false);
+                _ = switch_value.toggle();
+            },
             else => return false,
         }
         self.requestPaintSemantics(node);
@@ -2735,4 +2914,114 @@ test "scroll list pointer selection keyboard navigation and wheel virtualization
         }
     }
     try testing.expect(saw_list);
+}
+
+const ToggleContext = struct {
+    toggles: usize = 0,
+};
+
+fn toggleCallback(context: ?*anyopaque, node: core.NodeId) void {
+    _ = node;
+    const ctx: *ToggleContext = @ptrCast(@alignCast(context orelse return));
+    ctx.toggles += 1;
+}
+
+test "checkbox switch and progress bar integrate with pointer keyboard semantics and rendering" {
+    var bitmap = font.BitmapEngine.init();
+    var app: App = undefined;
+    try app.init(bitmap.engine(), .{
+        .direction = .row,
+        .padding = Edges.all(8),
+        .gap = 10,
+        .align_items = .center,
+    }, paint.Color.rgb(4, 8, 12));
+    defer app.deinit();
+    app.resize(320, 100, 320, 100, 1);
+    var toggle_ctx: ToggleContext = .{};
+    const action: Action = .{ .context = &toggle_ctx, .callback = &toggleCallback };
+    const checkbox = try app.create(app.rootId(), .{
+        .widget = .{ .checkbox = controls.Checkbox.init("Remember", .{ .font_size = 14 }) },
+        .action = action,
+    });
+    const switch_node = try app.create(app.rootId(), .{
+        .widget = .{ .@"switch" = controls.Switch.init("Enabled", .{ .font_size = 14 }) },
+        .action = action,
+    });
+    const progress = try app.create(app.rootId(), .{
+        .widget = .{ .progress_bar = controls.ProgressBar.init(0.25, .{ .height = 10 }) },
+        .style = .{ .width = .{ .fixed = 80 } },
+    });
+    app.layout();
+    try testing.expectEqual(@as(?f32, 0.25), app.progressBarState(progress).?.semantics().value);
+
+    // Checkbox hover, press, release toggles and invokes its callback.
+    const checkbox_center = rectCenter(app.nodeRect(checkbox));
+    try testing.expect(app.pointer(.{ .phase = .move, .position = checkbox_center }));
+    try testing.expect(app.checkboxState(checkbox).?.hovered);
+    try testing.expect(app.pointer(.{ .phase = .down, .position = checkbox_center, .button = .primary }));
+    try testing.expect(app.checkboxState(checkbox).?.pressed);
+    try testing.expect(app.focusedNode().?.eql(checkbox));
+    try testing.expect(app.pointer(.{ .phase = .up, .position = checkbox_center, .button = .primary }));
+    try testing.expect(app.checkboxState(checkbox).?.checked);
+    try testing.expectEqual(@as(usize, 1), toggle_ctx.toggles);
+
+    // Keyboard activation toggles the switch; disabled state clears focus and
+    // removes it from hit targets.
+    const tab_down: input.KeyEvent = .{ .phase = .down, .key = .{ .named = .tab } };
+    const space_down: input.KeyEvent = .{ .phase = .down, .key = .{ .named = .space } };
+    try testing.expect(app.key(tab_down));
+    try testing.expect(app.focusedNode().?.eql(switch_node));
+    try testing.expect(app.switchState(switch_node).?.focused);
+    try testing.expect(app.key(space_down));
+    try testing.expect(app.switchState(switch_node).?.checked);
+    try testing.expectEqual(@as(usize, 2), toggle_ctx.toggles);
+    try app.setEnabled(switch_node, false);
+    try testing.expect(app.focusedNode() == null);
+    try testing.expect(!app.switchState(switch_node).?.focused);
+    try testing.expect(!app.pointer(.{ .phase = .down, .position = rectCenter(app.nodeRect(switch_node)), .button = .primary }));
+    try app.setEnabled(switch_node, true);
+
+    // Direct setters and progress semantics.
+    try testing.expect(try app.setChecked(checkbox, false));
+    try testing.expect(!try app.setChecked(checkbox, false));
+    try testing.expect(try app.setProgress(progress, 0.75));
+    try testing.expect(!try app.setProgress(progress, 0.75));
+    try testing.expectError(error.InvalidNode, app.setChecked(.{ .scene = &app.scene, .index = 99, .generation = 1 }, true));
+
+    // Progress bar is non-interactive and absent from hit targets; semantic
+    // entries carry checked/value state.
+    try testing.expect(!app.pointer(.{ .phase = .down, .position = rectCenter(app.nodeRect(progress)), .button = .primary }));
+    app.refreshSemantics();
+    var saw_checkbox = false;
+    var saw_switch = false;
+    var saw_progress = false;
+    for (app.semantics()) |entry| {
+        if (entry.node.eql(checkbox)) {
+            saw_checkbox = true;
+            try testing.expect(entry.role == .checkbox);
+            try testing.expect(entry.checked == false);
+        } else if (entry.node.eql(switch_node)) {
+            saw_switch = true;
+            try testing.expect(entry.role == .@"switch");
+            try testing.expect(entry.checked == true);
+        } else if (entry.node.eql(progress)) {
+            saw_progress = true;
+            try testing.expect(entry.role == .progress_bar);
+            try testing.expectEqual(@as(?f32, 0.75), entry.value);
+        }
+    }
+    try testing.expect(saw_checkbox and saw_switch and saw_progress);
+
+    var pixels: [320 * 100 * 4]u8 = @splat(0);
+    try app.render(pixels[0..], 320, 100, 320 * 4);
+    try testing.expect(!app.needsPaint());
+    try testing.expect(!app.needsSemantics());
+
+    // Hiding clears checkbox/switch interaction state.
+    try testing.expect(app.pointer(.{ .phase = .down, .position = checkbox_center, .button = .primary }));
+    try testing.expect(app.checkboxState(checkbox).?.pressed);
+    try app.setVisible(checkbox, false);
+    try testing.expect(!app.checkboxState(checkbox).?.pressed);
+    try testing.expect(!app.checkboxState(checkbox).?.hovered);
+    try testing.expect(!app.checkboxState(checkbox).?.focused);
 }

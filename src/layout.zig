@@ -11,18 +11,28 @@
 //!
 //! Layout tree model:
 //! - Sizes use border-box semantics: fixed and percentage sizes include
-//!   padding. Margins are outside the border box.
+//!   padding. Margins are outside the border box. Optional min/max constraints
+//!   clamp the resolved border-box size; `aspect_ratio` (width/height) derives
+//!   a missing axis when the other axis is definite.
 //! - A leaf node (no children) derives automatic axes from its `content_size`
 //!   (for example text metrics) plus padding. A container derives automatic
-//!   axes from its children and ignores its own `content_size`.
+//!   axes from its flow children and ignores its own `content_size`.
 //! - Percentages resolve against the parent's definite content box. When a
 //!   parent axis is automatic (content derived), percentages on that axis are
 //!   treated as automatic.
 //! - `flex(weight)` is meaningful only on the parent's main axis. Flexible
 //!   children start from their intrinsic/content size and share positive free
-//!   space by weight. Negative free space shrinks flexible children
-//!   proportionally to their base size down to zero. On the cross axis a flex
-//!   size is treated as automatic.
+//!   space by weight per flex line. Negative free space shrinks flexible
+//!   children proportionally to their base size down to zero. On the cross axis
+//!   a flex size is treated as automatic.
+//! - `wrap = .wrap` breaks flow children into lines using base outer sizes;
+//!   `justify` distributes free main-axis space per line and `align_items` /
+//!   `align_self` align cross-axis children (`stretch` only affects automatic
+//!   cross sizes). `row_gap` and `column_gap` override `gap` per axis.
+//! - `position = .absolute` removes a child from flow and places it against the
+//!   parent content box using `left`/`right` and `top`/`bottom` insets (both
+//!   opposite insets stretch an automatic axis). `position = .relative`
+//!   applies inset offsets after flow placement without changing flow.
 //! - The root always fills the sanitized root size passed to `layout`.
 //! - Negative, NaN and infinite lengths are treated defensively as zero.
 
@@ -37,6 +47,33 @@ pub const Rect = geometry.Rect;
 /// Main-axis direction for a container's children.
 pub const Direction = enum { row, column };
 
+/// Whether children stay on one main-axis line or wrap to new lines.
+pub const Wrap = enum { nowrap, wrap };
+
+/// Main-axis distribution of a flex line.
+pub const Justify = enum {
+    start,
+    center,
+    end,
+    space_between,
+    space_around,
+    space_evenly,
+};
+
+/// Cross-axis alignment of children inside a flex line.
+pub const AlignItems = enum { start, center, end, stretch };
+
+/// Per-child cross-axis alignment override.
+pub const AlignSelf = enum { auto, start, center, end, stretch };
+
+/// Positioning strategy for a child.
+///
+/// `relative` participates in normal flow and applies optional inset offsets
+/// without changing flow geometry. `absolute` is removed from flow and placed
+/// relative to the parent's content box using optional `left`/`right` and
+/// `top`/`bottom` insets.
+pub const Position = enum { relative, absolute };
+
 /// How one axis of a node is sized.
 ///
 /// `percent` is a percentage of the parent's definite content size on that
@@ -49,12 +86,18 @@ pub const Sizing = union(enum) {
     flex: f32,
 };
 
-/// Layout properties of a node. Defaults are a row container with automatic
-/// sizes, zero spacing and no clipping.
+/// Layout properties of a node. Defaults preserve the initial simple row
+/// container with automatic sizes, start alignment, no wrapping and no
+/// clipping.
 ///
 /// `clip` clips descendants to this node's content box. Padding insets the
-/// content box; margins add outer space around the node; `gap` separates
-/// adjacent children along the main axis.
+/// content box; margins add outer space around the node. `gap` is the fallback
+/// for both axes; `row_gap` and `column_gap` override it when set. `min_width`,
+/// `max_width`, `min_height` and `max_height` clamp the resolved border-box
+/// size; `aspect_ratio` is width/height and derives a missing axis when one
+/// axis is definite. `align_items`/`align_self = .stretch` stretches children
+/// whose cross sizing is automatic. `position`/insets implement relative
+/// offsets and simple absolute placement.
 pub const Style = struct {
     direction: Direction = .row,
     width: Sizing = .auto,
@@ -62,7 +105,23 @@ pub const Style = struct {
     padding: Edges = .{},
     margin: Edges = .{},
     gap: f32 = 0,
+    row_gap: ?f32 = null,
+    column_gap: ?f32 = null,
     clip: bool = false,
+    wrap: Wrap = .nowrap,
+    justify: Justify = .start,
+    align_items: AlignItems = .start,
+    align_self: AlignSelf = .auto,
+    min_width: ?f32 = null,
+    max_width: ?f32 = null,
+    min_height: ?f32 = null,
+    max_height: ?f32 = null,
+    aspect_ratio: ?f32 = null,
+    position: Position = .relative,
+    top: ?f32 = null,
+    right: ?f32 = null,
+    bottom: ?f32 = null,
+    left: ?f32 = null,
 };
 
 /// Index handle for a node owned by a `Layout`. Indices remain valid across
@@ -94,6 +153,10 @@ pub const Node = struct {
     rect: Rect = .{},
     content_rect: Rect = .{},
     clip: Rect = .{},
+
+    /// Internal wrap assignment written while resolving the parent: true when
+    /// this child starts a new flex line. Read-only for callers.
+    line_break_before: bool = false,
 
     cache: Cache = .{},
 };
@@ -449,8 +512,9 @@ pub const Layout = struct {
         const padding = sanitizeEdges(style.padding);
         const is_row = style.direction == .row;
 
-        const width_known = resolveKnown(forced.width, style.width, basis.width, basis.width_definite);
-        const height_known = resolveKnown(forced.height, style.height, basis.height, basis.height_definite);
+        var width_known = resolveKnown(forced.width, style.width, basis.width, basis.width_definite);
+        var height_known = resolveKnown(forced.height, style.height, basis.height, basis.height_definite);
+        applyAspectRatio(style.aspect_ratio, &width_known, &height_known);
 
         const child_basis = Basis{
             .width = if (width_known) |w| @max(0, w - padding.horizontal()) else 0,
@@ -466,51 +530,246 @@ pub const Layout = struct {
             if (width_known == null) content_width = nonNegative(target.content_size.width);
             if (height_known == null) content_height = nonNegative(target.content_size.height);
         } else {
-            const gap = nonNegative(style.gap);
-            const child_count = self.resolveChildrenBase(id, child_basis);
-            const gap_total = if (child_count > 1) gap * @as(f32, @floatFromInt(child_count - 1)) else 0;
+            const main_gap = mainGap(style, is_row);
+            const cross_gap_value = crossGap(style, is_row);
+            var flow_count: usize = 0;
+
+            // Resolve flow children at their base sizes and clear prior wrap
+            // assignments; absolute children are resolved after the parent's
+            // final content size is known.
+            var child_opt = target.first_child;
+            while (child_opt) |child_id| : (child_opt = self.nodes.items[child_id.index].next_sibling) {
+                const child = &self.nodes.items[child_id.index];
+                if (child.style.position == .absolute) {
+                    child.line_break_before = false;
+                    continue;
+                }
+                _ = self.resolveNode(child_id, child_basis, .{});
+                child.line_break_before = false;
+                flow_count += 1;
+            }
 
             const main_known = if (is_row) width_known else height_known;
-            if (main_known) |main_size| {
-                const pad_main = if (is_row) padding.horizontal() else padding.vertical();
-                const content_main = @max(0, main_size - pad_main);
-                self.distributeFlex(id, child_basis, is_row, content_main, gap_total);
-            }
+            const cross_known = if (is_row) height_known else width_known;
+            const pad_main = if (is_row) padding.horizontal() else padding.vertical();
+            const pad_cross = if (is_row) padding.vertical() else padding.horizontal();
+            const content_main_def: ?f32 = if (main_known) |m| @max(0, m - pad_main) else null;
+            const content_cross_def: ?f32 = if (cross_known) |c| @max(0, c - pad_cross) else null;
 
-            var sum_main: f32 = 0;
-            var max_cross: f32 = 0;
-            var child_opt = target.first_child;
-            while (child_opt) |child_id| {
-                const child = &self.nodes.items[child_id.index];
-                const margin = sanitizeEdges(child.style.margin);
-                const outer_w = child.resolved_size.width + margin.horizontal();
-                const outer_h = child.resolved_size.height + margin.vertical();
-                if (is_row) {
-                    sum_main += outer_w;
-                    max_cross = @max(max_cross, outer_h);
-                } else {
-                    sum_main += outer_h;
-                    max_cross = @max(max_cross, outer_w);
+            if (style.wrap == .nowrap) {
+                if (self.firstFlowChild(id)) |first_flow| {
+                    if (content_main_def) |content_main| {
+                        self.distributeFlexRange(
+                            first_flow,
+                            null,
+                            child_basis,
+                            is_row,
+                            content_main,
+                            main_gap,
+                            flow_count,
+                        );
+                    }
+
+                    var line_cross: f32 = 0;
+                    var child_id = first_flow;
+                    while (self.nextFlowSibling(child_id)) |next_id| : (child_id = next_id) {
+                        const child = &self.nodes.items[child_id.index];
+                        const margin = sanitizeEdges(child.style.margin);
+                        line_cross = @max(line_cross, crossOuter(child.resolved_size, margin, is_row));
+                    }
+                    const last_child = self.nodes.items[child_id.index];
+                    const last_margin = sanitizeEdges(last_child.style.margin);
+                    line_cross = @max(line_cross, crossOuter(last_child.resolved_size, last_margin, is_row));
+                    if (content_cross_def) |defined_cross| line_cross = defined_cross;
+
+                    self.stretchLineChildren(first_flow, null, child_basis, is_row, line_cross, style.align_items);
+
+                    // Recompute flow-summed extents after flex/stretch resolution.
+                    var sum_main: f32 = 0;
+                    var max_cross: f32 = 0;
+                    var count: usize = 0;
+                    child_id = first_flow;
+                    while (true) {
+                        const child = &self.nodes.items[child_id.index];
+                        const margin = sanitizeEdges(child.style.margin);
+                        sum_main += mainOuter(child.resolved_size, margin, is_row);
+                        max_cross = @max(max_cross, crossOuter(child.resolved_size, margin, is_row));
+                        count += 1;
+                        child_id = self.nextFlowSibling(child_id) orelse break;
+                    }
+                    const gap_total = if (count > 1) main_gap * @as(f32, @floatFromInt(count - 1)) else 0;
+                    const final_main = sum_main + gap_total;
+                    if (is_row) {
+                        if (width_known == null) content_width = final_main;
+                        if (height_known == null) content_height = max_cross;
+                    } else {
+                        if (height_known == null) content_height = final_main;
+                        if (width_known == null) content_width = max_cross;
+                    }
                 }
-                child_opt = child.next_sibling;
-            }
-            const final_main = sum_main + gap_total;
-            if (is_row) {
-                if (width_known == null) content_width = final_main;
-                if (height_known == null) content_height = max_cross;
             } else {
-                if (width_known == null) content_width = max_cross;
-                if (height_known == null) content_height = final_main;
+                // Wrapping: assign each flow child to a line using base outer
+                // sizes before per-line flex distribution.
+                var first_flow: ?NodeId = null;
+                var has_flow = false;
+                var occupied_base: f32 = 0;
+                child_opt = target.first_child;
+                while (child_opt) |child_id| : (child_opt = self.nodes.items[child_id.index].next_sibling) {
+                    const child = &self.nodes.items[child_id.index];
+                    if (child.style.position == .absolute) continue;
+                    const margin = sanitizeEdges(child.style.margin);
+                    const outer_main = mainOuter(child.resolved_size, margin, is_row);
+                    if (!has_flow) {
+                        first_flow = child_id;
+                        child.line_break_before = true;
+                        occupied_base = outer_main;
+                        has_flow = true;
+                    } else {
+                        if (content_main_def) |limit| {
+                            if (occupied_base + main_gap + outer_main > limit + 1e-4) {
+                                child.line_break_before = true;
+                                occupied_base = outer_main;
+                            } else {
+                                occupied_base += main_gap + outer_main;
+                            }
+                        } else {
+                            occupied_base += main_gap + outer_main;
+                        }
+                    }
+                }
+                if (first_flow) |first| {
+                    var line_start: ?NodeId = first;
+                    var line_count: usize = 0;
+                    var max_line_main: f32 = 0;
+                    var total_cross: f32 = 0;
+                    while (line_start) |start_id| {
+                        const next_start = self.nextLineStart(start_id);
+                        var line_items: usize = 0;
+                        // Count current line items and base main size.
+                        var line_base_main: f32 = 0;
+                        var scan_id: ?NodeId = start_id;
+                        while (scan_id) |sid| {
+                            if (next_start) |end_id| {
+                                if (sid.eql(end_id)) break;
+                            }
+                            const child = &self.nodes.items[sid.index];
+                            const margin = sanitizeEdges(child.style.margin);
+                            if (line_items > 0) line_base_main += main_gap;
+                            line_base_main += mainOuter(child.resolved_size, margin, is_row);
+                            line_items += 1;
+                            scan_id = self.nextFlowSibling(sid);
+                        }
+                        if (content_main_def) |content_main| {
+                            self.distributeFlexRange(
+                                start_id,
+                                next_start,
+                                child_basis,
+                                is_row,
+                                content_main,
+                                main_gap,
+                                line_items,
+                            );
+                        }
+                        var line_max_cross: f32 = 0;
+                        var line_sum_main: f32 = 0;
+                        var line_count_items: usize = 0;
+                        scan_id = start_id;
+                        while (scan_id) |sid| {
+                            if (next_start) |end_id| {
+                                if (sid.eql(end_id)) break;
+                            }
+                            const child = &self.nodes.items[sid.index];
+                            const margin = sanitizeEdges(child.style.margin);
+                            if (line_count_items > 0) line_sum_main += main_gap;
+                            line_sum_main += mainOuter(child.resolved_size, margin, is_row);
+                            line_max_cross = @max(line_max_cross, crossOuter(child.resolved_size, margin, is_row));
+                            line_count_items += 1;
+                            scan_id = self.nextFlowSibling(sid);
+                        }
+                        var line_cross = line_max_cross;
+                        if (next_start == null) {
+                            if (content_cross_def) |defined_cross| line_cross = defined_cross;
+                        }
+                        self.stretchLineChildren(start_id, next_start, child_basis, is_row, line_cross, style.align_items);
+                        // Recompute after stretch (aspect-ratio children may
+                        // adjust their main axis when cross is forced).
+                        line_sum_main = 0;
+                        line_max_cross = 0;
+                        line_count_items = 0;
+                        scan_id = start_id;
+                        while (scan_id) |sid| {
+                            if (next_start) |end_id| {
+                                if (sid.eql(end_id)) break;
+                            }
+                            const child = &self.nodes.items[sid.index];
+                            const margin = sanitizeEdges(child.style.margin);
+                            if (line_count_items > 0) line_sum_main += main_gap;
+                            line_sum_main += mainOuter(child.resolved_size, margin, is_row);
+                            line_max_cross = @max(line_max_cross, crossOuter(child.resolved_size, margin, is_row));
+                            line_count_items += 1;
+                            scan_id = self.nextFlowSibling(sid);
+                        }
+                        max_line_main = @max(max_line_main, line_sum_main);
+                        total_cross += @max(line_cross, line_max_cross);
+                        line_count += 1;
+                        line_start = next_start;
+                    }
+                    if (line_count > 1) {
+                        total_cross += cross_gap_value * @as(f32, @floatFromInt(line_count - 1));
+                    }
+                    if (is_row) {
+                        if (width_known == null) content_width = max_line_main;
+                        if (height_known == null) content_height = total_cross;
+                    } else {
+                        if (height_known == null) content_height = max_line_main;
+                        if (width_known == null) content_width = total_cross;
+                    }
+                }
             }
         }
 
-        const width = width_known orelse content_width + padding.horizontal();
-        const height = height_known orelse content_height + padding.vertical();
+        const size = self.finishNodeSize(target, key, width_known, height_known, content_width, content_height, padding);
+
+        // Resolve absolute children against the parent's final content box and
+        // apply left+right / top+bottom stretching when the child axis is auto.
+        if (target.first_child != null) {
+            const content_width_final = @max(0, size.width - padding.horizontal());
+            const content_height_final = @max(0, size.height - padding.vertical());
+            const abs_basis = Basis{
+                .width = content_width_final,
+                .height = content_height_final,
+                .width_definite = true,
+                .height_definite = true,
+            };
+            var child_opt = target.first_child;
+            while (child_opt) |child_id| : (child_opt = self.nodes.items[child_id.index].next_sibling) {
+                const child = &self.nodes.items[child_id.index];
+                if (child.style.position != .absolute) continue;
+                _ = self.resolveNode(child_id, abs_basis, absoluteForced(child.style, abs_basis));
+            }
+        }
+
+        return size;
+    }
+
+    fn finishNodeSize(
+        self: *Layout,
+        target: *Node,
+        key: ResolveKey,
+        width_known: ?f32,
+        height_known: ?f32,
+        content_width: f32,
+        content_height: f32,
+        padding: Edges,
+    ) Size {
+        var width = width_known orelse content_width + padding.horizontal();
+        var height = height_known orelse content_height + padding.vertical();
+        width = clampDimension(width, target.style.min_width, target.style.max_width);
+        height = clampDimension(height, target.style.min_height, target.style.max_height);
         const size = Size{
             .width = finiteNonNegative(width),
             .height = finiteNonNegative(height),
         };
-
         target.resolved_size = size;
         target.cache.resolve_key = key;
         target.cache.has_resolve_cache = true;
@@ -519,36 +778,96 @@ pub const Layout = struct {
         return size;
     }
 
+    fn firstFlowChild(self: *const Layout, id: NodeId) ?NodeId {
+        var child_opt = self.nodes.items[id.index].first_child;
+        while (child_opt) |child_id| : (child_opt = self.nodes.items[child_id.index].next_sibling) {
+            if (self.nodes.items[child_id.index].style.position != .absolute) return child_id;
+        }
+        return null;
+    }
+
+    fn nextFlowSibling(self: *const Layout, id: NodeId) ?NodeId {
+        var child_opt = self.nodes.items[id.index].next_sibling;
+        while (child_opt) |child_id| : (child_opt = self.nodes.items[child_id.index].next_sibling) {
+            if (self.nodes.items[child_id.index].style.position != .absolute) return child_id;
+        }
+        return null;
+    }
+
+    fn nextLineStart(self: *const Layout, line_start: NodeId) ?NodeId {
+        var child_opt = self.nextFlowSibling(line_start);
+        while (child_opt) |child_id| : (child_opt = self.nextFlowSibling(child_id)) {
+            if (self.nodes.items[child_id.index].line_break_before) return child_id;
+        }
+        return null;
+    }
+
+    fn stretchLineChildren(
+        self: *Layout,
+        first: NodeId,
+        end_exclusive: ?NodeId,
+        child_basis: Basis,
+        is_row: bool,
+        line_cross: f32,
+        parent_align: AlignItems,
+    ) void {
+        var child_id: ?NodeId = first;
+        while (child_id) |sid| {
+            if (end_exclusive) |end_id| {
+                if (sid.eql(end_id)) break;
+            }
+            const child = &self.nodes.items[sid.index];
+            const margin = sanitizeEdges(child.style.margin);
+            const alignment = effectiveAlign(parent_align, child.style.align_self);
+            if (alignment == .stretch and crossIsAuto(child.style, is_row)) {
+                const target_cross = @max(0, line_cross - marginCross(margin, is_row));
+                const forced = if (is_row)
+                    Forced{ .height = target_cross }
+                else
+                    Forced{ .width = target_cross };
+                _ = self.resolveNode(sid, child_basis, forced);
+            }
+            child_id = self.nextFlowSibling(sid);
+        }
+    }
+
     /// Resolve each child at its base (intrinsic) size and return child count.
     fn resolveChildrenBase(self: *Layout, id: NodeId, child_basis: Basis) usize {
         var count: usize = 0;
         var child_opt = self.nodes.items[id.index].first_child;
         while (child_opt) |child_id| : (child_opt = self.nodes.items[child_id.index].next_sibling) {
+            if (self.nodes.items[child_id.index].style.position == .absolute) continue;
             _ = self.resolveNode(child_id, child_basis, .{});
             count += 1;
         }
         return count;
     }
 
-    fn distributeFlex(
+    fn distributeFlexRange(
         self: *Layout,
-        id: NodeId,
+        first: NodeId,
+        end_exclusive: ?NodeId,
         child_basis: Basis,
         is_row: bool,
         content_main: f32,
-        gap_total: f32,
+        gap: f32,
+        items_count: usize,
     ) void {
         var total_weight: f32 = 0;
         var base_occupied: f32 = 0;
         var flex_base_sum: f32 = 0;
 
-        var child_opt = self.nodes.items[id.index].first_child;
-        while (child_opt) |child_id| : (child_opt = self.nodes.items[child_id.index].next_sibling) {
+        var child_opt: ?NodeId = first;
+        while (child_opt) |child_id| {
+            if (end_exclusive) |end_id| {
+                if (child_id.eql(end_id)) break;
+            }
             const child = &self.nodes.items[child_id.index];
+            child_opt = self.nextFlowSibling(child_id);
+            if (child.style.position == .absolute) continue;
             const margin = sanitizeEdges(child.style.margin);
             const main_size = if (is_row) child.resolved_size.width else child.resolved_size.height;
-            const margin_main = if (is_row) margin.horizontal() else margin.vertical();
-            base_occupied += main_size + margin_main;
+            base_occupied += main_size + marginMain(margin, is_row);
 
             const weight = flexWeight(child.style, is_row);
             if (weight > 0) {
@@ -558,12 +877,18 @@ pub const Layout = struct {
         }
 
         if (total_weight <= 0) return;
+        const gap_total = if (items_count > 1) gap * @as(f32, @floatFromInt(items_count - 1)) else 0;
         const free = content_main - (base_occupied + gap_total);
 
         if (free > 0) {
-            child_opt = self.nodes.items[id.index].first_child;
-            while (child_opt) |child_id| : (child_opt = self.nodes.items[child_id.index].next_sibling) {
+            child_opt = first;
+            while (child_opt) |child_id| {
+                if (end_exclusive) |end_id| {
+                    if (child_id.eql(end_id)) break;
+                }
                 const child = &self.nodes.items[child_id.index];
+                child_opt = self.nextFlowSibling(child_id);
+                if (child.style.position == .absolute) continue;
                 const weight = flexWeight(child.style, is_row);
                 if (weight <= 0) continue;
                 const base = if (is_row) child.resolved_size.width else child.resolved_size.height;
@@ -572,9 +897,14 @@ pub const Layout = struct {
             }
         } else if (free < 0 and flex_base_sum > 0) {
             const fraction = @min(@as(f32, 1), (-free) / flex_base_sum);
-            child_opt = self.nodes.items[id.index].first_child;
-            while (child_opt) |child_id| : (child_opt = self.nodes.items[child_id.index].next_sibling) {
+            child_opt = first;
+            while (child_opt) |child_id| {
+                if (end_exclusive) |end_id| {
+                    if (child_id.eql(end_id)) break;
+                }
                 const child = &self.nodes.items[child_id.index];
+                child_opt = self.nextFlowSibling(child_id);
+                if (child.style.position == .absolute) continue;
                 const weight = flexWeight(child.style, is_row);
                 if (weight <= 0) continue;
                 const base = if (is_row) child.resolved_size.width else child.resolved_size.height;
@@ -596,7 +926,8 @@ pub const Layout = struct {
         }
         self.arranged_count += 1;
 
-        const padding = sanitizeEdges(target.style.padding);
+        const style = target.style;
+        const padding = sanitizeEdges(style.padding);
         const border_rect = Rect{
             .x = origin.x,
             .y = origin.y,
@@ -619,34 +950,260 @@ pub const Layout = struct {
         target.cache.needs_arrange = false;
         target.cache.dirty = false;
 
-        const child_clip = if (target.style.clip)
+        const child_clip = if (style.clip)
             intersectOrEmpty(inherited_clip, content_rect)
         else
             inherited_clip;
-        const gap = nonNegative(target.style.gap);
-        const is_row = target.style.direction == .row;
-        var cursor: f32 = if (is_row) content_rect.x else content_rect.y;
+        const is_row = style.direction == .row;
+        const main_gap = mainGap(style, is_row);
+        const cross_gap_value = crossGap(style, is_row);
+        const content_main_extent = if (is_row) content_rect.width else content_rect.height;
+        const content_cross_extent = if (is_row) content_rect.height else content_rect.width;
+        var line_cross_cursor: f32 = if (is_row) content_rect.y else content_rect.x;
 
+        var line_start = self.firstFlowChild(id);
+        while (line_start) |start_id| {
+            const next_line = if (style.wrap == .wrap) self.nextLineStart(start_id) else null;
+            var line_count: usize = 0;
+            var line_occupied_main: f32 = 0;
+            var line_max_cross: f32 = 0;
+            var scan: ?NodeId = start_id;
+            while (scan) |sid| {
+                if (next_line) |end_id| {
+                    if (sid.eql(end_id)) break;
+                }
+                const child = &self.nodes.items[sid.index];
+                const margin = sanitizeEdges(child.style.margin);
+                if (line_count > 0) line_occupied_main += main_gap;
+                line_occupied_main += mainOuter(child.resolved_size, margin, is_row);
+                line_max_cross = @max(line_max_cross, crossOuter(child.resolved_size, margin, is_row));
+                line_count += 1;
+                scan = self.nextFlowSibling(sid);
+            }
+            if (line_count == 0) break;
+
+            const line_cross_extent = if (style.wrap == .nowrap) content_cross_extent else line_max_cross;
+            var start_offset: f32 = 0;
+            var extra_gap: f32 = 0;
+            const free = content_main_extent - line_occupied_main;
+            if (free > 0) {
+                switch (style.justify) {
+                    .start => {},
+                    .center => start_offset = free / 2,
+                    .end => start_offset = free,
+                    .space_between => {
+                        if (line_count > 1) {
+                            extra_gap = free / @as(f32, @floatFromInt(line_count - 1));
+                        }
+                    },
+                    .space_around => {
+                        const spacing = free / @as(f32, @floatFromInt(line_count));
+                        start_offset = spacing / 2;
+                        extra_gap = spacing;
+                    },
+                    .space_evenly => {
+                        const spacing = free / @as(f32, @floatFromInt(line_count + 1));
+                        start_offset = spacing;
+                        extra_gap = spacing;
+                    },
+                }
+            }
+            var main_cursor: f32 = (if (is_row) content_rect.x else content_rect.y) + start_offset;
+
+            scan = start_id;
+            while (scan) |sid| {
+                if (next_line) |end_id| {
+                    if (sid.eql(end_id)) break;
+                }
+                const child = &self.nodes.items[sid.index];
+                const margin = sanitizeEdges(child.style.margin);
+                const child_size = child.resolved_size;
+                const outer_cross = crossOuter(child_size, margin, is_row);
+                const alignment = effectiveAlign(style.align_items, child.style.align_self);
+                const cross_offset: f32 = switch (alignment) {
+                    .start, .stretch => 0,
+                    .center => (line_cross_extent - outer_cross) / 2,
+                    .end => line_cross_extent - outer_cross,
+                };
+                const main_pos = main_cursor + marginStart(margin, is_row);
+                var child_origin: Point = if (is_row)
+                    .{
+                        .x = main_pos,
+                        .y = line_cross_cursor + cross_offset + margin.top,
+                    }
+                else
+                    .{
+                        .x = line_cross_cursor + cross_offset + margin.left,
+                        .y = main_pos,
+                    };
+
+                if (child.style.position == .relative) {
+                    applyRelativeOffset(child.style, &child_origin);
+                }
+
+                if (is_row) {
+                    main_cursor = main_pos + child_size.width + margin.right + main_gap + extra_gap;
+                } else {
+                    main_cursor = main_pos + child_size.height + margin.bottom + main_gap + extra_gap;
+                }
+                if (self.arrangeNode(sid, child_origin, child_clip)) geometry_changed = true;
+                scan = self.nextFlowSibling(sid);
+            }
+
+            if (style.wrap == .wrap) {
+                line_cross_cursor += line_cross_extent + cross_gap_value;
+            }
+            line_start = next_line;
+        }
+
+        // Absolute children are positioned relative to the parent content box
+        // and do not affect flow placement.
         var child_opt = target.first_child;
         while (child_opt) |child_id| : (child_opt = self.nodes.items[child_id.index].next_sibling) {
             const child = &self.nodes.items[child_id.index];
+            if (child.style.position != .absolute) continue;
             const margin = sanitizeEdges(child.style.margin);
             const child_size = child.resolved_size;
-            const child_origin: Point = if (is_row)
-                .{ .x = cursor + margin.left, .y = content_rect.y + margin.top }
-            else
-                .{ .x = content_rect.x + margin.left, .y = cursor + margin.top };
-
-            if (is_row) {
-                cursor = child_origin.x + child_size.width + margin.right + gap;
-            } else {
-                cursor = child_origin.y + child_size.height + margin.bottom + gap;
+            var x = content_rect.x + margin.left;
+            if (child.style.left) |value| {
+                x += nonNegative(value);
+            } else if (child.style.right) |value| {
+                x = content_rect.x + content_rect.width - nonNegative(value) - child_size.width - margin.right;
             }
-            if (self.arrangeNode(child_id, child_origin, child_clip)) geometry_changed = true;
+            var y = content_rect.y + margin.top;
+            if (child.style.top) |value| {
+                y += nonNegative(value);
+            } else if (child.style.bottom) |value| {
+                y = content_rect.y + content_rect.height - nonNegative(value) - child_size.height - margin.bottom;
+            }
+            if (self.arrangeNode(child_id, .{ .x = x, .y = y }, child_clip)) geometry_changed = true;
         }
         return geometry_changed;
     }
 };
+
+fn applyAspectRatio(aspect_ratio: ?f32, width: *?f32, height: *?f32) void {
+    const ratio = aspect_ratio orelse return;
+    if (!std.math.isFinite(ratio) or ratio <= 0) return;
+    if (width.* != null and height.* == null) {
+        height.* = nonNegative(width.*.? / ratio);
+    } else if (height.* != null and width.* == null) {
+        width.* = nonNegative(height.*.? * ratio);
+    }
+}
+
+fn resolvedRowGap(style: Style) f32 {
+    return if (style.row_gap) |value| nonNegative(value) else nonNegative(style.gap);
+}
+
+fn resolvedColumnGap(style: Style) f32 {
+    return if (style.column_gap) |value| nonNegative(value) else nonNegative(style.gap);
+}
+
+fn mainGap(style: Style, is_row: bool) f32 {
+    return if (is_row) resolvedColumnGap(style) else resolvedRowGap(style);
+}
+
+fn crossGap(style: Style, is_row: bool) f32 {
+    return if (is_row) resolvedRowGap(style) else resolvedColumnGap(style);
+}
+
+fn marginMain(margin: Edges, is_row: bool) f32 {
+    return if (is_row) margin.left + margin.right else margin.top + margin.bottom;
+}
+
+fn marginCross(margin: Edges, is_row: bool) f32 {
+    return if (is_row) margin.top + margin.bottom else margin.left + margin.right;
+}
+
+fn marginStart(margin: Edges, is_row: bool) f32 {
+    return if (is_row) margin.left else margin.top;
+}
+
+fn mainOuter(size: Size, margin: Edges, is_row: bool) f32 {
+    const main = if (is_row) size.width else size.height;
+    return nonNegative(main) + marginMain(margin, is_row);
+}
+
+fn crossOuter(size: Size, margin: Edges, is_row: bool) f32 {
+    const cross = if (is_row) size.height else size.width;
+    return nonNegative(cross) + marginCross(margin, is_row);
+}
+
+fn crossIsAuto(style: Style, is_row: bool) bool {
+    const sizing = if (is_row) style.height else style.width;
+    return switch (sizing) {
+        .auto, .flex => true,
+        .fixed, .percent => false,
+    };
+}
+
+fn effectiveAlign(parent_align: AlignItems, align_self: AlignSelf) AlignItems {
+    return switch (align_self) {
+        .auto => parent_align,
+        .start => .start,
+        .center => .center,
+        .end => .end,
+        .stretch => .stretch,
+    };
+}
+
+fn absoluteForced(style: Style, basis: Basis) Forced {
+    var forced: Forced = .{};
+    const width_auto = switch (style.width) {
+        .auto, .flex => true,
+        .fixed, .percent => false,
+    };
+    const height_auto = switch (style.height) {
+        .auto, .flex => true,
+        .fixed, .percent => false,
+    };
+    const margin = sanitizeEdges(style.margin);
+    if (width_auto) {
+        if (style.left != null and style.right != null and basis.width_definite) {
+            forced.width = @max(
+                0,
+                basis.width - nonNegative(style.left.?) - nonNegative(style.right.?) - margin.horizontal(),
+            );
+        }
+    }
+    if (height_auto) {
+        if (style.top != null and style.bottom != null and basis.height_definite) {
+            forced.height = @max(
+                0,
+                basis.height - nonNegative(style.top.?) - nonNegative(style.bottom.?) - margin.vertical(),
+            );
+        }
+    }
+    return forced;
+}
+
+fn applyRelativeOffset(style: Style, origin: *Point) void {
+    if (style.left) |value| {
+        origin.x += nonNegative(value);
+    } else if (style.right) |value| {
+        origin.x -= nonNegative(value);
+    }
+    if (style.top) |value| {
+        origin.y += nonNegative(value);
+    } else if (style.bottom) |value| {
+        origin.y -= nonNegative(value);
+    }
+}
+
+fn clampDimension(value: f32, min_value: ?f32, max_value: ?f32) f32 {
+    var result = finiteNonNegative(value);
+    if (max_value) |maximum| {
+        const max_sanitized = finiteNonNegative(maximum);
+        if (max_sanitized > 0 or (std.math.isFinite(maximum) and maximum >= 0)) {
+            result = @min(result, max_sanitized);
+        }
+    }
+    if (min_value) |minimum| {
+        result = @max(result, finiteNonNegative(minimum));
+    }
+    return result;
+}
 
 fn freshNode(style: Style, content_size: Size) Node {
     return .{
@@ -1280,4 +1837,264 @@ test "appendChild validates nodes, duplicates and cycles" {
     _ = layout.layout(.{ .width = 20, .height = 20 });
     try expectRectApprox(layout.rect(a), .{ .x = 0, .y = 0, .width = 0, .height = 0 });
     try expectRectApprox(layout.rect(b), .{ .x = 0, .y = 0, .width = 0, .height = 0 });
+}
+
+test "flex wrap breaks rows and columns and uses cross gaps" {
+    var row = try Layout.init(testing.allocator, .{
+        .direction = .column,
+    });
+    defer row.deinit();
+    const rroot = row.root();
+    const row_wrap = try row.createNode(.{
+        .direction = .row,
+        .wrap = .wrap,
+        .gap = 10,
+        .width = .{ .fixed = 100 },
+        .height = .auto,
+    }, .{});
+    const r1 = try row.createNode(.{ .width = .{ .fixed = 40 }, .height = .{ .fixed = 20 } }, .{});
+    const r2 = try row.createNode(.{ .width = .{ .fixed = 40 }, .height = .{ .fixed = 20 } }, .{});
+    const r3 = try row.createNode(.{ .width = .{ .fixed = 40 }, .height = .{ .fixed = 20 } }, .{});
+    try row.appendChild(rroot, row_wrap);
+    try row.appendChild(row_wrap, r1);
+    try row.appendChild(row_wrap, r2);
+    try row.appendChild(row_wrap, r3);
+    _ = row.layout(.{ .width = 200, .height = 200 });
+    try expectRectApprox(row.rect(row_wrap), .{ .x = 0, .y = 0, .width = 100, .height = 50 });
+    try expectRectApprox(row.rect(r1), .{ .x = 0, .y = 0, .width = 40, .height = 20 });
+    try expectRectApprox(row.rect(r2), .{ .x = 50, .y = 0, .width = 40, .height = 20 });
+    try expectRectApprox(row.rect(r3), .{ .x = 0, .y = 30, .width = 40, .height = 20 });
+
+    var col = try Layout.init(testing.allocator, .{
+        .direction = .row,
+    });
+    defer col.deinit();
+    const croot = col.root();
+    const col_wrap = try col.createNode(.{
+        .direction = .column,
+        .wrap = .wrap,
+        .gap = 10,
+        .width = .auto,
+        .height = .{ .fixed = 100 },
+    }, .{});
+    const c1 = try col.createNode(.{ .width = .{ .fixed = 20 }, .height = .{ .fixed = 40 } }, .{});
+    const c2 = try col.createNode(.{ .width = .{ .fixed = 20 }, .height = .{ .fixed = 40 } }, .{});
+    const c3 = try col.createNode(.{ .width = .{ .fixed = 20 }, .height = .{ .fixed = 40 } }, .{});
+    try col.appendChild(croot, col_wrap);
+    try col.appendChild(col_wrap, c1);
+    try col.appendChild(col_wrap, c2);
+    try col.appendChild(col_wrap, c3);
+    _ = col.layout(.{ .width = 200, .height = 200 });
+    try expectRectApprox(col.rect(col_wrap), .{ .x = 0, .y = 0, .width = 50, .height = 100 });
+    try expectRectApprox(col.rect(c1), .{ .x = 0, .y = 0, .width = 20, .height = 40 });
+    try expectRectApprox(col.rect(c2), .{ .x = 0, .y = 50, .width = 20, .height = 40 });
+    try expectRectApprox(col.rect(c3), .{ .x = 30, .y = 0, .width = 20, .height = 40 });
+
+    // Separate row/column gaps override the main-axis fallback.
+    var gaps = try Layout.init(testing.allocator, .{
+        .direction = .row,
+        .wrap = .wrap,
+        .gap = 100,
+        .row_gap = 4,
+        .column_gap = 6,
+    });
+    defer gaps.deinit();
+    const groot = gaps.root();
+    const g1 = try gaps.createNode(.{ .width = .{ .fixed = 30 }, .height = .{ .fixed = 10 } }, .{});
+    const g2 = try gaps.createNode(.{ .width = .{ .fixed = 30 }, .height = .{ .fixed = 10 } }, .{});
+    const g3 = try gaps.createNode(.{ .width = .{ .fixed = 30 }, .height = .{ .fixed = 10 } }, .{});
+    try gaps.appendChild(groot, g1);
+    try gaps.appendChild(groot, g2);
+    try gaps.appendChild(groot, g3);
+    _ = gaps.layout(.{ .width = 70, .height = 100 });
+    try expectRectApprox(gaps.rect(g1), .{ .x = 0, .y = 0, .width = 30, .height = 10 });
+    try expectRectApprox(gaps.rect(g2), .{ .x = 36, .y = 0, .width = 30, .height = 10 });
+    try expectRectApprox(gaps.rect(g3), .{ .x = 0, .y = 14, .width = 30, .height = 10 });
+}
+
+test "justify content distributes main-axis free space" {
+    const Case = struct {
+        justify: Justify,
+        xs: [3]f32,
+    };
+    const cases = [_]Case{
+        .{ .justify = .start, .xs = .{ 0, 40, 80 } },
+        .{ .justify = .center, .xs = .{ 45, 85, 125 } },
+        .{ .justify = .end, .xs = .{ 90, 130, 170 } },
+        .{ .justify = .space_between, .xs = .{ 0, 85, 170 } },
+        .{ .justify = .space_around, .xs = .{ 15, 85, 155 } },
+        .{ .justify = .space_evenly, .xs = .{ 22.5, 85, 147.5 } },
+    };
+    for (cases) |case| {
+        var layout = try Layout.init(testing.allocator, .{
+            .direction = .row,
+            .gap = 10,
+            .justify = case.justify,
+        });
+        defer layout.deinit();
+        const root = layout.root();
+        var children: [3]NodeId = undefined;
+        for (&children) |*child| {
+            child.* = try layout.createNode(.{
+                .width = .{ .fixed = 30 },
+                .height = .{ .fixed = 20 },
+            }, .{});
+            try layout.appendChild(root, child.*);
+        }
+        _ = layout.layout(.{ .width = 200, .height = 40 });
+        for (children, 0..) |child, index| {
+            try testing.expectApproxEqAbs(case.xs[index], layout.rect(child).x, 0.001);
+        }
+    }
+}
+
+test "align items and align self position and stretch cross axis" {
+    const AlignCase = struct { alignment: AlignItems, y: f32 };
+    const cases = [_]AlignCase{
+        .{ .alignment = .start, .y = 0 },
+        .{ .alignment = .center, .y = 40 },
+        .{ .alignment = .end, .y = 80 },
+    };
+    for (cases) |case| {
+        var layout = try Layout.init(testing.allocator, .{
+            .direction = .row,
+            .align_items = case.alignment,
+        });
+        defer layout.deinit();
+        const root = layout.root();
+        const a = try layout.createNode(.{ .width = .{ .fixed = 20 }, .height = .{ .fixed = 20 } }, .{});
+        const b = try layout.createNode(.{
+            .width = .{ .fixed = 20 },
+            .height = .{ .fixed = 20 },
+            .align_self = .start,
+        }, .{});
+        try layout.appendChild(root, a);
+        try layout.appendChild(root, b);
+        _ = layout.layout(.{ .width = 200, .height = 100 });
+        try testing.expectApproxEqAbs(case.y, layout.rect(a).y, 0.001);
+        // align_self = .start overrides the container's alignment.
+        try testing.expectApproxEqAbs(@as(f32, 0), layout.rect(b).y, 0.001);
+    }
+
+    var stretch = try Layout.init(testing.allocator, .{
+        .direction = .row,
+        .align_items = .stretch,
+        .gap = 10,
+    });
+    defer stretch.deinit();
+    const root = stretch.root();
+    const auto_child = try stretch.createNode(.{
+        .width = .{ .fixed = 40 },
+        .height = .auto,
+    }, .{ .width = 0, .height = 10 });
+    const fixed_child = try stretch.createNode(.{
+        .width = .{ .fixed = 40 },
+        .height = .{ .fixed = 20 },
+    }, .{});
+    const centered = try stretch.createNode(.{
+        .width = .{ .fixed = 40 },
+        .height = .{ .fixed = 20 },
+        .align_self = .center,
+    }, .{});
+    try stretch.appendChild(root, auto_child);
+    try stretch.appendChild(root, fixed_child);
+    try stretch.appendChild(root, centered);
+    _ = stretch.layout(.{ .width = 200, .height = 100 });
+    try expectRectApprox(stretch.rect(auto_child), .{ .x = 0, .y = 0, .width = 40, .height = 100 });
+    try expectRectApprox(stretch.rect(fixed_child), .{ .x = 50, .y = 0, .width = 40, .height = 20 });
+    try expectRectApprox(stretch.rect(centered), .{ .x = 100, .y = 40, .width = 40, .height = 20 });
+}
+
+test "min max constraints and aspect ratio clamp resolved sizes" {
+    var layout = try Layout.init(testing.allocator, .{ .direction = .row, .gap = 10 });
+    defer layout.deinit();
+    const root = layout.root();
+    const clamped = try layout.createNode(.{
+        .width = .{ .fixed = 200 },
+        .height = .{ .fixed = 30 },
+        .max_width = 120,
+        .min_width = 80,
+        .min_height = 60,
+    }, .{});
+    const ratio_w = try layout.createNode(.{
+        .width = .{ .fixed = 100 },
+        .height = .auto,
+        .aspect_ratio = 2,
+    }, .{});
+    const ratio_h = try layout.createNode(.{
+        .width = .auto,
+        .height = .{ .fixed = 60 },
+        .aspect_ratio = 2,
+    }, .{});
+    const max_zero = try layout.createNode(.{
+        .width = .{ .fixed = 30 },
+        .height = .{ .fixed = 10 },
+        .max_width = 0,
+    }, .{});
+    try layout.appendChild(root, clamped);
+    try layout.appendChild(root, ratio_w);
+    try layout.appendChild(root, ratio_h);
+    try layout.appendChild(root, max_zero);
+    _ = layout.layout(.{ .width = 400, .height = 100 });
+    try testing.expectApproxEqAbs(@as(f32, 120), layout.rect(clamped).width, 0.001);
+    try testing.expectApproxEqAbs(@as(f32, 60), layout.rect(clamped).height, 0.001);
+    try testing.expectApproxEqAbs(@as(f32, 100), layout.rect(ratio_w).width, 0.001);
+    try testing.expectApproxEqAbs(@as(f32, 50), layout.rect(ratio_w).height, 0.001);
+    try testing.expectApproxEqAbs(@as(f32, 120), layout.rect(ratio_h).width, 0.001);
+    try testing.expectApproxEqAbs(@as(f32, 60), layout.rect(ratio_h).height, 0.001);
+    try testing.expectApproxEqAbs(@as(f32, 0), layout.rect(max_zero).width, 0.001);
+}
+
+test "relative offsets and absolute inset placement stay out of flow" {
+    var layout = try Layout.init(testing.allocator, .{
+        .direction = .column,
+        .padding = Edges.all(10),
+    });
+    defer layout.deinit();
+    const root = layout.root();
+    const relative = try layout.createNode(.{
+        .width = .{ .fixed = 30 },
+        .height = .{ .fixed = 15 },
+        .left = 5,
+        .top = 7,
+    }, .{});
+    const absolute = try layout.createNode(.{
+        .width = .{ .fixed = 20 },
+        .height = .{ .fixed = 10 },
+        .position = .absolute,
+        .left = 10,
+        .top = 20,
+    }, .{});
+    const stretched = try layout.createNode(.{
+        .width = .auto,
+        .height = .{ .fixed = 10 },
+        .position = .absolute,
+        .left = 10,
+        .right = 10,
+        .top = 5,
+    }, .{});
+    const corner = try layout.createNode(.{
+        .width = .{ .fixed = 20 },
+        .height = .{ .fixed = 10 },
+        .position = .absolute,
+        .right = 5,
+        .bottom = 5,
+    }, .{});
+    const flow_next = try layout.createNode(.{
+        .width = .{ .fixed = 40 },
+        .height = .{ .fixed = 20 },
+    }, .{});
+    try layout.appendChild(root, relative);
+    try layout.appendChild(root, absolute);
+    try layout.appendChild(root, stretched);
+    try layout.appendChild(root, corner);
+    try layout.appendChild(root, flow_next);
+    _ = layout.layout(.{ .width = 100, .height = 100 });
+    // Root content box is x=10,y=10,w=80,h=80; relative child shifts by insets.
+    try expectRectApprox(layout.rect(relative), .{ .x = 15, .y = 17, .width = 30, .height = 15 });
+    // Absolute children ignore column flow; flow_next starts after relative.
+    try expectRectApprox(layout.rect(flow_next), .{ .x = 10, .y = 25, .width = 40, .height = 20 });
+    try expectRectApprox(layout.rect(absolute), .{ .x = 20, .y = 30, .width = 20, .height = 10 });
+    try expectRectApprox(layout.rect(stretched), .{ .x = 20, .y = 15, .width = 60, .height = 10 });
+    try expectRectApprox(layout.rect(corner), .{ .x = 65, .y = 75, .width = 20, .height = 10 });
 }
