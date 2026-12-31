@@ -2,6 +2,6 @@
     .name = .ziv,
     .version = "0.0.1",
     .minimum_zig_version = "0.17.1",
-    .paths = .{ "build.zig", "build.zig.zon", "src", "README.md", "LICENSE", "docs" },
+    .paths = .{ "build.zig", "build.zig.zon", "macos_root.zig", "src", "README.md", "LICENSE", "docs" },
     .fingerprint = 0xab7e3073aa3f3b8c,
 }

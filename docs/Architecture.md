@@ -23,6 +23,9 @@ modules; enabling `-Dreactive=true` additionally exposes `reactive` and
 | `input` | Hit testing, focus, pointer capture and typed event routing | `core`, `geometry` |
 | `text` | UTF-8 measurement, clusters and greedy line wrapping | Caller-provided metrics callback |
 | `runtime` | Host-driven update phases, deadlines, wakeups and backpressure | Caller-provided host/hooks |
+| `bitmap_font` | Deterministic built-in 5x7 pixel font for printable ASCII, with `?` fallback, measurement and clipped pixel drawing; no atlas or allocator | `geometry`, `paint`, `software` |
+| `showcase` | Fixed-storage interactive demo composing scene, layout, input, text, paint, software rendering and bitmap text; not part of the core library | `core`, `geometry`, `input`, `layout`, `paint`, `software`, `text`, `bitmap_font` |
+| `platform/macos` | macOS adapter and AppKit Objective-C shim: window lifecycle, native events, software RGBA presentation | `window.m`/`window.h` (Cocoa/CoreGraphics), Zig adapter selected by `build.zig` only for macOS targets |
 | `reactive` | Standalone state and change notification | No GUI |
 | `binding` | Translate state changes into imperative setters | `reactive`, `core` |
 
@@ -47,8 +50,23 @@ caller glue. At present the application keeps its own association between
 `core.NodeId` and layout node index, supplies committed rectangles as input
 targets, translates layout/text results into commands for software rendering,
 and maps its pending flags into runtime work. `text` does not bundle a font
-engine; it takes caller metrics. `runtime` does not import `core`. This avoids
-hidden global registries while the integration adapter surface is still small.
+engine; it takes caller metrics, while `bitmap_font` supplies pixel glyphs for
+the example. `runtime` does not import `core`. This avoids hidden global
+registries while the integration adapter surface is still small.
+
+The macOS example is wired outside the default library build.
+`src/examples/macos_window.zig` is the example entry point and `src/showcase.zig`
+composes the demo scene. `macos_root.zig` is the build-root module glue that
+re-exports the example entry point (so the example and adapter can keep their
+imports inside `src/`) and includes the adapter tests. `build.zig` compiles the
+example and `test-macos` modules only when the selected target OS is macOS,
+adding `src` to the include path, compiling `src/platform/macos/window.m` with
+`-fobjc-arc`, and linking libc plus the Cocoa and CoreGraphics frameworks. The
+macOS adapter uses explicit `extern` declarations mirroring `window.h` rather
+than `@cImport`. Platform-specific imports stay at the adapter boundary
+(`src/platform/macos.zig` and the Objective-C shim); controls, scene and
+headless modules do not branch on OS names. The default `ziv` module, headless
+tests and reactive option remain independent of AppKit and Objective-C.
 
 With `-Dreactive=true`, a `VisibilityBinding` borrows a boolean signal and a
 stable `Node` address. It does not accept `NodeId`; scene-backed bindings remain
@@ -99,7 +117,7 @@ the remaining integration work is tracked in the [roadmap](Roadmap.md).
 | Accessibility | Planned semantic tree and action routing | Support nonvisual interaction independently of paint |
 | Paint | `paint`: backend-independent draw commands | Describe drawing and clipping without native window or GPU objects |
 | Renderer | `software`: synchronous deterministic rasterizer | Queued/asynchronous backend completion and resource lifetime still planned |
-| Host adapter | `runtime`: host update phases, wakeups and backpressure | Let the application drive the [runtime](Runtime.md); native adapters still planned |
+| Host adapter | `runtime`: host update phases, wakeups and backpressure; `platform/macos`: initial AppKit window/event/presentation adapter, with `runtime` loop integration still planned | Let the application drive the [runtime](Runtime.md); native adapters beyond the initial macOS example still planned |
 
 Data flows in both directions at the host boundary. Input and wakeups enter
 through adapters; drawing and semantic updates leave through separate sinks.

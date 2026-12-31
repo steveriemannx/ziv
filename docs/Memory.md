@@ -50,6 +50,26 @@ long-lived node on removal.
   fallible storage before publishing links or callbacks. On failure leave a
   valid prior state or document exactly what was committed and how to retry.
 
+## Native macOS adapter and window
+
+The macOS shim owns the native window and its backing pixel storage. All native
+window calls run on the main thread. `EventSink` is caller-owned storage whose
+address the native window retains as callback context; it must outlive the
+window and every callback. Callback code may call `stop`, `frame`, `present`
+and `setTitle` on the owning window, but must not call `create`, `run` or
+`destroy` reentrantly or move the window value. Destroy the window before the
+adapter context it borrows stops existing.
+
+`ziv_mac_window_frame` returns a writable RGBA8888 buffer owned by the shim:
+the caller borrows it for the duration of a frame write and must not retain the
+pointer across resize, backing-scale change or destroy. The shim replaces or
+frees that buffer on resize, backing-scale change or destroy.
+
+Each native event passes a borrowed `ZivMacEvent` to the callback. Its `text`
+slice is valid only for the duration of that callback; copy UTF-8 text before
+retaining, queuing or using it after the callback returns. Event slices and
+the frame buffer are never owned or freed by the Zig adapter or example.
+
 ## Completion and shutdown
 
 For synchronous rendering, consumption may finish before the draw call

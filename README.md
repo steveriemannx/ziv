@@ -22,10 +22,30 @@ generation-checked `NodeId` handles, parent/child links and scoped subtree
 destruction with independent paint, layout and semantic requests. Headless
 modules provide a retained box layout, draw commands, a deterministic software
 rasterizer, hit testing/focus/pointer capture, UTF-8 text measurement and
-wrapping, and a host-driven runtime loop with explicit wakeups. These modules
-are composed by the caller today. The opt-in configuration adds a signal and a
-single-node binding for stable standalone `Node` addresses. There is no native
-window host, control library or automatic Scene-to-layout adapter yet.
+wrapping, a bitmap pixel font, and a host-driven runtime loop with explicit
+wakeups. These modules are composed by the caller today. The opt-in
+configuration adds a signal and a single-node binding for stable standalone
+`Node` addresses.
+
+## Native macOS example
+
+On a macOS host with Xcode Command Line Tools (or an Xcode SDK), build and run
+the native example with:
+
+```sh
+zig build run-macos
+```
+
+This builds and installs `zig-out/bin/ziv-macos`, then opens an AppKit window.
+The example composes a headless showcase from the retained scene, layout,
+input, text, paint, software renderer and bitmap font modules, and presents
+software-rendered RGBA frames in the window. Adapter conversion tests can be
+run with `zig build test-macos`. The example is the first real host, not a
+complete native host or framework: full IME/composition guarantees,
+accessibility, GPU rendering and other platforms remain planned. The default
+library build and headless tests do not require macOS, AppKit, Objective-C or
+reactive code; the macOS example is only compiled when the selected target is
+macOS, and `run-macos` and `test-macos` report unavailable on other targets.
 
 ## Design guide
 
